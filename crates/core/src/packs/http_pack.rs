@@ -1,0 +1,823 @@
+use crate::error::CoreError;
+use crate::file_writer::{meta_path_for, PositionalFileWriter, ResumeMeta};
+use crate::models::{RemoteFile, SegmentState, SegmentStatus};
+use crate::packs::{DownloadPack, DownloadRequest, DownloadResult, ProgressReport};
+use crate::speed_limiter::EmaSpeedMeter;
+use crate::transport::{is_permanent_http_status, validate_content_range, HttpTransport};
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio::time::sleep;
+
+pub const MIN_SPLIT_BYTES: u64 = 512 * 1024; // 512 KiB
+const META_FLUSH_INTERVAL: Duration = Duration::from_millis(1500);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_TRANSIENT_RETRIES: usize = 4;
+
+fn status_to_u8(s: SegmentStatus) -> u8 {
+    match s {
+        SegmentStatus::Idle => 0,
+        SegmentStatus::Connecting => 1,
+        SegmentStatus::Receiving => 2,
+        SegmentStatus::Finished => 3,
+        SegmentStatus::Failed => 4,
+    }
+}
+
+fn u8_to_status(v: u8) -> SegmentStatus {
+    match v {
+        0 => SegmentStatus::Idle,
+        1 => SegmentStatus::Connecting,
+        2 => SegmentStatus::Receiving,
+        3 => SegmentStatus::Finished,
+        _ => SegmentStatus::Failed,
+    }
+}
+
+struct SegmentBounds {
+    committed: u64,
+    reserved: u64,
+    end: u64,
+}
+
+struct LiveSegment {
+    index: usize,
+    start: u64,
+    bounds: Mutex<SegmentBounds>,
+    status: AtomicU8,
+    speed_bps: AtomicU64,
+}
+
+impl LiveSegment {
+    fn new(index: usize, start: u64, current: u64, end: u64, status: SegmentStatus) -> Self {
+        Self {
+            index,
+            start,
+            bounds: Mutex::new(SegmentBounds {
+                committed: current,
+                reserved: current,
+                end,
+            }),
+            status: AtomicU8::new(status_to_u8(status)),
+            speed_bps: AtomicU64::new(0),
+        }
+    }
+
+    fn set_status(&self, status: SegmentStatus) {
+        self.status.store(status_to_u8(status), Ordering::Release);
+    }
+
+    fn status(&self) -> SegmentStatus {
+        u8_to_status(self.status.load(Ordering::Acquire))
+    }
+
+    fn snapshot(&self) -> SegmentState {
+        let b = self.bounds.lock().expect("segment bounds lock poisoned");
+        SegmentState {
+            index: self.index,
+            start: self.start,
+            current: b.committed,
+            end: b.end,
+            status: self.status(),
+            speed_bps: self.speed_bps.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reserves a disjoint slice strictly within `[reserved ..= end]`.
+    /// Because `try_steal` only splits bytes strictly above `reserved`, no two
+    /// workers can ever write to overlapping byte offsets.
+    fn reserve_write(&self, max_len: usize) -> Option<(u64, usize)> {
+        let mut b = self.bounds.lock().expect("segment bounds lock poisoned");
+        if b.reserved > b.end {
+            return None;
+        }
+        let avail = (b.end - b.reserved + 1).min(max_len as u64) as usize;
+        if avail == 0 {
+            return None;
+        }
+        let offset = b.reserved;
+        b.reserved += avail as u64;
+        Some((offset, avail))
+    }
+
+    fn commit_write(&self, written: usize) {
+        let mut b = self.bounds.lock().expect("segment bounds lock poisoned");
+        b.committed += written as u64;
+    }
+
+    fn rollback_uncommitted(&self) {
+        let mut b = self.bounds.lock().expect("segment bounds lock poisoned");
+        b.reserved = b.committed;
+    }
+
+    fn remaining_unreserved(&self) -> (u64, u64) {
+        let b = self.bounds.lock().expect("segment bounds lock poisoned");
+        if b.reserved > b.end {
+            (0, b.end)
+        } else {
+            (b.end - b.reserved + 1, b.end)
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        let b = self.bounds.lock().expect("segment bounds lock poisoned");
+        b.committed > b.end
+    }
+}
+
+struct SegmentCoordinator {
+    segments: Mutex<Vec<Arc<LiveSegment>>>,
+    fallback_single: AtomicBool,
+}
+
+impl SegmentCoordinator {
+    fn new(initial: Vec<SegmentState>) -> Self {
+        let live: Vec<Arc<LiveSegment>> = initial
+            .into_iter()
+            .map(|s| {
+                let status = if s.current > s.end {
+                    SegmentStatus::Finished
+                } else {
+                    SegmentStatus::Idle
+                };
+                Arc::new(LiveSegment::new(s.index, s.start, s.current, s.end, status))
+            })
+            .collect();
+        Self {
+            segments: Mutex::new(live),
+            fallback_single: AtomicBool::new(false),
+        }
+    }
+
+    fn claim_next_or_steal(&self) -> Option<Arc<LiveSegment>> {
+        let mut list = self.segments.lock().expect("coordinator mutex poisoned");
+
+        // 1. Prefer any Idle segment that still has remaining bytes
+        for seg in list.iter() {
+            if seg.status() == SegmentStatus::Idle && !seg.is_done() {
+                seg.set_status(SegmentStatus::Connecting);
+                return Some(Arc::clone(seg));
+            }
+        }
+
+        // 2. Dynamic work-stealing: find active segment with largest unreserved remainder
+        let mut best_idx: Option<usize> = None;
+        let mut best_rem: u64 = 0;
+
+        for (i, seg) in list.iter().enumerate() {
+            if matches!(
+                seg.status(),
+                SegmentStatus::Connecting | SegmentStatus::Receiving
+            ) {
+                let (rem, _) = seg.remaining_unreserved();
+                if rem >= MIN_SPLIT_BYTES && rem > best_rem {
+                    best_rem = rem;
+                    best_idx = Some(i);
+                }
+            }
+        }
+
+        let target_idx = best_idx?;
+        let target = Arc::clone(&list[target_idx]);
+
+        let stolen = {
+            let mut b = target.bounds.lock().expect("segment bounds lock poisoned");
+            if b.reserved > b.end {
+                return None;
+            }
+            let rem = b.end - b.reserved + 1;
+            if rem < MIN_SPLIT_BYTES {
+                return None;
+            }
+            let half = rem / 2;
+            let new_end = b.reserved + half - 1;
+            let old_end = b.end;
+            let stolen_start = new_end + 1;
+            if stolen_start > old_end {
+                return None;
+            }
+            b.end = new_end;
+            (stolen_start, old_end)
+        };
+
+        let next_index = list.len();
+        let new_seg = Arc::new(LiveSegment::new(
+            next_index,
+            stolen.0,
+            stolen.0,
+            stolen.1,
+            SegmentStatus::Connecting,
+        ));
+        list.push(Arc::clone(&new_seg));
+        Some(new_seg)
+    }
+
+    fn snapshot(&self) -> Vec<SegmentState> {
+        let list = self.segments.lock().expect("coordinator mutex poisoned");
+        list.iter().map(|s| s.snapshot()).collect()
+    }
+
+    fn total_downloaded(&self) -> u64 {
+        let list = self.segments.lock().expect("coordinator mutex poisoned");
+        list.iter()
+            .map(|s| {
+                let b = s.bounds.lock().expect("segment bounds lock poisoned");
+                b.committed.saturating_sub(s.start)
+            })
+            .sum()
+    }
+
+    fn all_done(&self) -> bool {
+        let list = self.segments.lock().expect("coordinator mutex poisoned");
+        !list.is_empty() && list.iter().all(|s| s.is_done())
+    }
+}
+
+pub struct HttpPack {
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl HttpPack {
+    pub fn new(transport: Arc<dyn HttpTransport>) -> Self {
+        Self { transport }
+    }
+
+    fn build_initial_segments(total_size: u64, requested_connections: u8) -> Vec<SegmentState> {
+        if total_size == 0 {
+            return Vec::new();
+        }
+        let max_by_size = (total_size / MIN_SPLIT_BYTES).max(1) as usize;
+        let count = (requested_connections as usize)
+            .clamp(1, 32)
+            .min(max_by_size)
+            .max(1);
+
+        let chunk = total_size / count as u64;
+        let mut segments = Vec::with_capacity(count);
+        for i in 0..count {
+            let start = i as u64 * chunk;
+            let end = if i == count - 1 {
+                total_size - 1
+            } else {
+                start + chunk - 1
+            };
+            segments.push(SegmentState {
+                index: i,
+                start,
+                current: start,
+                end,
+                status: SegmentStatus::Idle,
+                speed_bps: 0,
+            });
+        }
+        segments
+    }
+
+    async fn run_single_stream(
+        &self,
+        req: &DownloadRequest,
+        remote: &RemoteFile,
+        writer: Arc<PositionalFileWriter>,
+    ) -> Result<DownloadResult, CoreError> {
+        writer.reset_to_size(remote.file_size)?;
+        let meta_path = meta_path_for(&req.target_path);
+        ResumeMeta::remove_if_exists(&meta_path);
+
+        let mut resp = self
+            .transport
+            .open_stream(&remote.final_url, &req.headers, None)
+            .await?;
+
+        let total_size = resp.content_length.or(remote.file_size);
+        let mut cancel_rx = req.cancel_rx.clone();
+        let mut downloaded: u64 = 0;
+        let mut meter = EmaSpeedMeter::new(0);
+        let mut last_emit = Instant::now();
+
+        loop {
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err(CoreError::Cancelled);
+                    }
+                    continue;
+                }
+                chunk = resp.stream.next() => chunk,
+            };
+
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            let chunk = chunk_res?;
+            req.speed_limiter.acquire(chunk.len()).await;
+
+            let w = Arc::clone(&writer);
+            let off = downloaded;
+            let len = chunk.len();
+            tokio::task::spawn_blocking(move || w.write_at(off, &chunk))
+                .await
+                .map_err(|e| CoreError::Other(e.to_string()))??;
+
+            downloaded += len as u64;
+
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                let (speed_bps, eta_seconds) = meter.sample(downloaded, total_size);
+                let end = total_size
+                    .map(|t| t.saturating_sub(1))
+                    .unwrap_or_else(|| downloaded.saturating_sub(1));
+                (req.on_progress)(ProgressReport {
+                    downloaded_bytes: downloaded,
+                    total_size,
+                    speed_bps,
+                    eta_seconds,
+                    supports_range: false,
+                    segments: vec![SegmentState {
+                        index: 0,
+                        start: 0,
+                        current: downloaded,
+                        end,
+                        status: SegmentStatus::Receiving,
+                        speed_bps,
+                    }],
+                });
+                last_emit = Instant::now();
+            }
+        }
+
+        writer.sync_all()?;
+        let final_total = downloaded;
+        (req.on_progress)(ProgressReport {
+            downloaded_bytes: final_total,
+            total_size: Some(final_total),
+            speed_bps: 0,
+            eta_seconds: Some(0),
+            supports_range: false,
+            segments: if final_total == 0 {
+                vec![]
+            } else {
+                vec![SegmentState {
+                    index: 0,
+                    start: 0,
+                    current: final_total,
+                    end: final_total.saturating_sub(1),
+                    status: SegmentStatus::Finished,
+                    speed_bps: 0,
+                }]
+            },
+        });
+
+        Ok(DownloadResult {
+            total_bytes: final_total,
+            supports_range: false,
+            etag: resp.etag.or_else(|| remote.etag.clone()),
+            last_modified: resp.last_modified.or_else(|| remote.last_modified.clone()),
+        })
+    }
+}
+
+#[async_trait]
+impl DownloadPack for HttpPack {
+    fn id(&self) -> &'static str {
+        "http"
+    }
+
+    fn priority(&self) -> u32 {
+        10
+    }
+
+    fn matches(&self, url: &str) -> bool {
+        let lower = url.trim().to_ascii_lowercase();
+        lower.starts_with("http://") || lower.starts_with("https://")
+    }
+
+    async fn probe(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<RemoteFile, CoreError> {
+        self.transport.probe(url, headers).await
+    }
+
+    async fn run_download(&self, req: DownloadRequest) -> Result<DownloadResult, CoreError> {
+        if *req.cancel_rx.borrow() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let remote = self.transport.probe(&req.url, &req.headers).await?;
+
+        let writer = Arc::new(PositionalFileWriter::open_existing(
+            &req.target_path,
+            remote.file_size.filter(|&s| s > 0),
+        )?);
+
+        // If server does not support Range, size is unknown, or reported size is 0
+        // (some dynamic/chunked servers report Content-Length: 0 on HEAD), stream cleanly via GET.
+        let Some(total_size) = remote
+            .file_size
+            .filter(|&sz| sz > 0 && remote.supports_range)
+        else {
+            return self.run_single_stream(&req, &remote, writer).await;
+        };
+
+        let meta_path: PathBuf = meta_path_for(&req.target_path);
+
+        // Validate existing .vdmmeta against remote file size & ETag/Last-Modified
+        let initial_segments = match load_valid_resume_segments(&meta_path, total_size, &remote) {
+            Some(segs) => segs,
+            None => {
+                // Stale, corrupt, or absent meta -> start clean
+                ResumeMeta::remove_if_exists(&meta_path);
+                writer.reset_to_size(Some(total_size))?;
+                Self::build_initial_segments(total_size, req.connections)
+            }
+        };
+
+        let coordinator = Arc::new(SegmentCoordinator::new(initial_segments));
+        let worker_count = (req.connections as usize)
+            .clamp(1, 32)
+            .min(((total_size / MIN_SPLIT_BYTES).max(1)) as usize)
+            .max(1);
+
+        let (internal_cancel_tx, internal_cancel_rx) = watch::channel(false);
+
+        // Bridge external cancel_rx into internal_cancel_tx
+        let mut ext_cancel = req.cancel_rx.clone();
+        let int_cancel_bridge = internal_cancel_tx.clone();
+        let bridge_handle = tokio::spawn(async move {
+            loop {
+                if *ext_cancel.borrow() {
+                    let _ = int_cancel_bridge.send(true);
+                    break;
+                }
+                if ext_cancel.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Supervisor task: throttled progress reporting (150 ms) + atomic .vdmmeta flush (1500 ms)
+        let sup_coord = Arc::clone(&coordinator);
+        let sup_on_progress = Arc::clone(&req.on_progress);
+        let sup_meta_path = meta_path.clone();
+        let sup_etag = remote.etag.clone();
+        let sup_lm = remote.last_modified.clone();
+        let mut sup_cancel = internal_cancel_rx.clone();
+
+        let sup_handle = tokio::spawn(async move {
+            let mut meter = EmaSpeedMeter::new(sup_coord.total_downloaded());
+            let mut last_flush = Instant::now();
+            let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
+
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let downloaded = sup_coord.total_downloaded();
+                        let (speed_bps, eta_seconds) = meter.sample(downloaded, Some(total_size));
+                        let segments = sup_coord.snapshot();
+                        (sup_on_progress)(ProgressReport {
+                            downloaded_bytes: downloaded,
+                            total_size: Some(total_size),
+                            speed_bps,
+                            eta_seconds,
+                            supports_range: true,
+                            segments: segments.clone(),
+                        });
+
+                        if last_flush.elapsed() >= META_FLUSH_INTERVAL {
+                            let meta = ResumeMeta {
+                                version: ResumeMeta::CURRENT_VERSION,
+                                total_size,
+                                etag: sup_etag.clone(),
+                                last_modified: sup_lm.clone(),
+                                segments,
+                            };
+                            let _ = meta.save_atomic(&sup_meta_path);
+                            last_flush = Instant::now();
+                        }
+                    }
+                    _ = sup_cancel.changed() => {
+                        if *sup_cancel.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Spawn N concurrent workers with dynamic work-stealing
+        let mut worker_handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let transport = Arc::clone(&self.transport);
+            let coord = Arc::clone(&coordinator);
+            let writer = Arc::clone(&writer);
+            let limiter = Arc::clone(&req.speed_limiter);
+            let url = remote.final_url.clone();
+            let headers = req.headers.clone();
+            let cancel_tx = internal_cancel_tx.clone();
+            let cancel_rx = internal_cancel_rx.clone();
+
+            worker_handles.push(tokio::spawn(async move {
+                run_worker_loop(
+                    transport, coord, writer, limiter, url, headers, total_size, cancel_tx,
+                    cancel_rx,
+                )
+                .await
+            }));
+        }
+
+        let mut first_error: Option<CoreError> = None;
+        for handle in worker_handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_error.is_none() || matches!(e, CoreError::PermanentHttp(_)) {
+                        first_error = Some(e);
+                    }
+                }
+                Err(join_err) => {
+                    if first_error.is_none() {
+                        first_error = Some(CoreError::Other(join_err.to_string()));
+                    }
+                }
+            }
+        }
+
+        let _ = internal_cancel_tx.send(true);
+        let _ = sup_handle.await;
+        bridge_handle.abort();
+
+        // Check if server rejected Range mid-flight and triggered single-stream fallback
+        if coordinator.fallback_single.load(Ordering::SeqCst) && !*req.cancel_rx.borrow() {
+            return self.run_single_stream(&req, &remote, writer).await;
+        }
+
+        // Flush final metadata state on cancel/error so resume is exact
+        let final_segments = coordinator.snapshot();
+        if *req.cancel_rx.borrow() {
+            let meta = ResumeMeta {
+                version: ResumeMeta::CURRENT_VERSION,
+                total_size,
+                etag: remote.etag.clone(),
+                last_modified: remote.last_modified.clone(),
+                segments: final_segments,
+            };
+            let _ = meta.save_atomic(&meta_path);
+            let _ = writer.sync_all();
+            return Err(CoreError::Cancelled);
+        }
+
+        if let Some(err) = first_error {
+            let meta = ResumeMeta {
+                version: ResumeMeta::CURRENT_VERSION,
+                total_size,
+                etag: remote.etag.clone(),
+                last_modified: remote.last_modified.clone(),
+                segments: final_segments,
+            };
+            let _ = meta.save_atomic(&meta_path);
+            let _ = writer.sync_all();
+            return Err(err);
+        }
+
+        if !coordinator.all_done() {
+            return Err(CoreError::Other(
+                "download workers exited before all segments completed".to_string(),
+            ));
+        }
+
+        writer.sync_all()?;
+        ResumeMeta::remove_if_exists(&meta_path);
+
+        (req.on_progress)(ProgressReport {
+            downloaded_bytes: total_size,
+            total_size: Some(total_size),
+            speed_bps: 0,
+            eta_seconds: Some(0),
+            supports_range: true,
+            segments: coordinator.snapshot(),
+        });
+
+        Ok(DownloadResult {
+            total_bytes: total_size,
+            supports_range: true,
+            etag: remote.etag,
+            last_modified: remote.last_modified,
+        })
+    }
+}
+
+fn load_valid_resume_segments(
+    meta_path: &std::path::Path,
+    total_size: u64,
+    remote: &RemoteFile,
+) -> Option<Vec<SegmentState>> {
+    if !meta_path.exists() {
+        return None;
+    }
+    let meta = ResumeMeta::load(meta_path).ok()?;
+    if meta.total_size != total_size || meta.segments.is_empty() {
+        return None;
+    }
+    if let (Some(rem_etag), Some(meta_etag)) = (&remote.etag, &meta.etag) {
+        if rem_etag != meta_etag {
+            return None;
+        }
+    } else if let (Some(rem_lm), Some(meta_lm)) = (&remote.last_modified, &meta.last_modified) {
+        if rem_lm != meta_lm {
+            return None;
+        }
+    }
+    Some(meta.segments)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_loop(
+    transport: Arc<dyn HttpTransport>,
+    coord: Arc<SegmentCoordinator>,
+    writer: Arc<PositionalFileWriter>,
+    limiter: Arc<crate::speed_limiter::TokenBucketLimiter>,
+    url: String,
+    headers: BTreeMap<String, String>,
+    total_size: u64,
+    cancel_tx: watch::Sender<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<(), CoreError> {
+    while let Some(seg) = coord.claim_next_or_steal() {
+        let mut retries = 0usize;
+
+        loop {
+            if *cancel_rx.borrow() {
+                seg.rollback_uncommitted();
+                seg.set_status(SegmentStatus::Idle);
+                seg.speed_bps.store(0, Ordering::Relaxed);
+                return Err(CoreError::Cancelled);
+            }
+
+            let (req_start, req_end) = {
+                let b = seg.bounds.lock().expect("segment bounds lock poisoned");
+                if b.committed > b.end {
+                    seg.set_status(SegmentStatus::Finished);
+                    seg.speed_bps.store(0, Ordering::Relaxed);
+                    break;
+                }
+                (b.committed, b.end)
+            };
+
+            seg.set_status(SegmentStatus::Connecting);
+            let stream_res = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        seg.rollback_uncommitted();
+                        seg.set_status(SegmentStatus::Idle);
+                        seg.speed_bps.store(0, Ordering::Relaxed);
+                        return Err(CoreError::Cancelled);
+                    }
+                    continue;
+                }
+                res = transport.open_stream(&url, &headers, Some((req_start, req_end))) => res,
+            };
+
+            let mut resp = match stream_res {
+                Ok(r) => r,
+                Err(CoreError::PermanentHttp(code)) => {
+                    seg.set_status(SegmentStatus::Failed);
+                    seg.speed_bps.store(0, Ordering::Relaxed);
+                    let _ = cancel_tx.send(true);
+                    return Err(CoreError::PermanentHttp(code));
+                }
+                Err(e) => {
+                    retries += 1;
+                    if retries > MAX_TRANSIENT_RETRIES {
+                        seg.set_status(SegmentStatus::Failed);
+                        seg.speed_bps.store(0, Ordering::Relaxed);
+                        let _ = cancel_tx.send(true);
+                        return Err(e);
+                    }
+                    sleep(Duration::from_millis(250 * (1u64 << (retries - 1)))).await;
+                    continue;
+                }
+            };
+
+            // Guard against servers that ignore Range and return 200 OK or invalid Content-Range
+            if resp.status == 200 {
+                coord.fallback_single.store(true, Ordering::SeqCst);
+                let _ = cancel_tx.send(true);
+                return Ok(());
+            }
+            if resp.status != 206 {
+                if is_permanent_http_status(resp.status) {
+                    seg.set_status(SegmentStatus::Failed);
+                    let _ = cancel_tx.send(true);
+                    return Err(CoreError::PermanentHttp(resp.status));
+                }
+                retries += 1;
+                if retries > MAX_TRANSIENT_RETRIES {
+                    seg.set_status(SegmentStatus::Failed);
+                    let _ = cancel_tx.send(true);
+                    return Err(CoreError::Http(format!("unexpected HTTP {}", resp.status)));
+                }
+                sleep(Duration::from_millis(250 * (1u64 << (retries - 1)))).await;
+                continue;
+            }
+            if let Some(cr) = resp.content_range.as_deref() {
+                if !validate_content_range(cr, req_start, req_end, Some(total_size)) {
+                    coord.fallback_single.store(true, Ordering::SeqCst);
+                    let _ = cancel_tx.send(true);
+                    return Ok(());
+                }
+            }
+
+            seg.set_status(SegmentStatus::Receiving);
+            let mut seg_meter = EmaSpeedMeter::new(req_start);
+            let mut stream_failed: Option<CoreError> = None;
+
+            loop {
+                if seg.is_done() {
+                    break;
+                }
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            seg.rollback_uncommitted();
+                            seg.set_status(SegmentStatus::Idle);
+                            seg.speed_bps.store(0, Ordering::Relaxed);
+                            return Err(CoreError::Cancelled);
+                        }
+                        continue;
+                    }
+                    item = resp.stream.next() => item,
+                };
+
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
+
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        stream_failed = Some(e);
+                        break;
+                    }
+                };
+
+                let Some((offset, to_write)) = seg.reserve_write(chunk.len()) else {
+                    // Segment end was shrunk by a work-stealer and we have already reached our new end!
+                    break;
+                };
+
+                limiter.acquire(to_write).await;
+
+                let w = Arc::clone(&writer);
+                let slice = chunk.slice(0..to_write);
+                let write_res = tokio::task::spawn_blocking(move || w.write_at(offset, &slice))
+                    .await
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+
+                if let Err(io_err) = write_res {
+                    seg.rollback_uncommitted();
+                    seg.set_status(SegmentStatus::Failed);
+                    seg.speed_bps.store(0, Ordering::Relaxed);
+                    let _ = cancel_tx.send(true);
+                    return Err(io_err);
+                }
+
+                seg.commit_write(to_write);
+                let (spd, _) = seg_meter.sample(offset + to_write as u64, None);
+                seg.speed_bps.store(spd, Ordering::Relaxed);
+
+                if to_write < chunk.len() || seg.is_done() {
+                    break;
+                }
+            }
+
+            if seg.is_done() {
+                seg.set_status(SegmentStatus::Finished);
+                seg.speed_bps.store(0, Ordering::Relaxed);
+                break;
+            }
+
+            // Stream ended prematurely or errored: retry from committed offset
+            seg.rollback_uncommitted();
+            retries += 1;
+            if retries > MAX_TRANSIENT_RETRIES {
+                seg.set_status(SegmentStatus::Failed);
+                seg.speed_bps.store(0, Ordering::Relaxed);
+                let _ = cancel_tx.send(true);
+                return Err(stream_failed.unwrap_or_else(|| {
+                    CoreError::Http("stream closed before segment finished".to_string())
+                }));
+            }
+            sleep(Duration::from_millis(250 * (1u64 << (retries - 1)))).await;
+        }
+    }
+
+    Ok(())
+}

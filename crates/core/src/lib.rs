@@ -4,8 +4,11 @@ pub mod error;
 pub mod events;
 pub mod file_writer;
 pub mod models;
+pub mod packs;
 pub mod services;
+pub mod speed_limiter;
 pub mod storage;
+pub mod transport;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
