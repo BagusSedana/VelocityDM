@@ -1,0 +1,59 @@
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+
+pub fn show_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+pub fn open_file_info(app: &AppHandle, initial_url: Option<&str>) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("file-info") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let mut path = "index.html?window=file-info".to_string();
+    if let Some(u) = initial_url.filter(|s| !s.trim().is_empty()) {
+        let encoded = url::form_urlencoded::byte_serialize(u.as_bytes()).collect::<String>();
+        path.push_str("&url=");
+        path.push_str(&encoded);
+    }
+
+    WebviewWindowBuilder::new(app, "file-info", WebviewUrl::App(path.into()))
+        .title("Download File Info — VelocityDM")
+        .inner_size(580.0, 440.0)
+        .resizable(false)
+        .center()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+pub fn open_progress(app: &AppHandle, task_id: &str) -> Result<(), String> {
+    let label = format!("progress-{task_id}");
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let encoded_id = url::form_urlencoded::byte_serialize(task_id.as_bytes()).collect::<String>();
+    let path = format!("index.html?window=progress&taskId={encoded_id}");
+
+    WebviewWindowBuilder::new(app, &label, WebviewUrl::App(path.into()))
+        .title("Download Progress — VelocityDM")
+        .inner_size(620.0, 520.0)
+        .min_inner_size(520.0, 420.0)
+        .resizable(true)
+        .center()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
