@@ -1,7 +1,20 @@
+import { MainWindow } from "@/windows/MainWindow";
+import { FileInfoWindow } from "@/windows/FileInfoWindow";
+import { ProgressWindow } from "@/windows/ProgressWindow";
+
 export default function App() {
-  return (
-    <div className="flex h-screen items-center justify-center bg-slate-950 text-slate-100">
-      VelocityDM Bootstrapping...
-    </div>
-  );
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get("window");
+
+  if (view === "file-info") {
+    const initialUrl = params.get("url") ?? undefined;
+    return <FileInfoWindow initialUrl={initialUrl} />;
+  }
+
+  if (view === "progress") {
+    const taskId = params.get("taskId") ?? "";
+    return <ProgressWindow taskId={taskId} />;
+  }
+
+  return <MainWindow />;
 }

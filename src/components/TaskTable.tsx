@@ -1,0 +1,433 @@
+import { useMemo, useState, useEffect } from "react";
+import {
+  useReactTable,
+  getCoreRowModel,
+  getSortedRowModel,
+  flexRender,
+  createColumnHelper,
+  type SortingState,
+} from "@tanstack/react-table";
+import {
+  FileArchive,
+  FileAudio,
+  FileCode2,
+  FileText,
+  FileVideo,
+  File,
+  Play,
+  Pause,
+  FolderOpen,
+  ExternalLink,
+  Trash2,
+  Activity,
+  ShieldCheck,
+  Copy,
+  ArrowUpDown,
+} from "lucide-react";
+import type { CategoryDto, TaskDto, TaskStatus } from "@protocol/index";
+import {
+  formatBytes,
+  formatEta,
+  formatPercent,
+  formatSpeed,
+  formatTimestamp,
+} from "@/utils/format";
+
+interface TaskTableProps {
+  tasks: TaskDto[];
+  categories: CategoryDto[];
+  selectedTaskIds: string[];
+  onSelectChange: (ids: string[]) => void;
+  onStart: (id: string) => void;
+  onPause: (id: string) => void;
+  onRemove: (id: string, deleteFiles: boolean) => void;
+  onOpenFile: (id: string) => void;
+  onRevealFolder: (id: string) => void;
+  onOpenProgress: (id: string) => void;
+  onVerifySha256: (id: string) => void;
+}
+
+const columnHelper = createColumnHelper<TaskDto>();
+
+function categoryIcon(categoryId: string) {
+  const props = { size: 15, className: "shrink-0 opacity-80" };
+  switch (categoryId) {
+    case "compressed":
+      return <FileArchive {...props} />;
+    case "documents":
+      return <FileText {...props} />;
+    case "music":
+      return <FileAudio {...props} />;
+    case "programs":
+      return <FileCode2 {...props} />;
+    case "video":
+      return <FileVideo {...props} />;
+    default:
+      return <File {...props} />;
+  }
+}
+
+function statusMeta(status: TaskStatus): { label: string; color: string } {
+  switch (status) {
+    case "running":
+      return { label: "Downloading", color: "var(--accent)" };
+    case "completed":
+      return { label: "Complete", color: "var(--emerald)" };
+    case "paused":
+      return { label: "Paused", color: "var(--amber)" };
+    case "waiting":
+      return { label: "Waiting", color: "var(--text-secondary)" };
+    case "queued":
+      return { label: "Queued", color: "var(--text-secondary)" };
+    case "failed":
+      return { label: "Error", color: "var(--crimson)" };
+  }
+}
+
+export function TaskTable({
+  tasks,
+  categories,
+  selectedTaskIds,
+  onSelectChange,
+  onStart,
+  onPause,
+  onRemove,
+  onOpenFile,
+  onRevealFolder,
+  onOpenProgress,
+  onVerifySha256,
+}: TaskTableProps) {
+  const [sorting, setSorting] = useState<SortingState>([
+    { id: "createdAt", desc: true },
+  ]);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    task: TaskDto;
+  } | null>(null);
+
+  useEffect(() => {
+    const close = () => setContextMenu(null);
+    window.addEventListener("click", close);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("blur", close);
+    };
+  }, []);
+
+  const categoryMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of categories) map.set(c.id, c.name);
+    return map;
+  }, [categories]);
+
+  const columns = useMemo(
+    () => [
+      columnHelper.accessor("filename", {
+        header: "File name",
+        cell: (info) => {
+          const task = info.row.original;
+          return (
+            <div className="flex items-center gap-2 overflow-hidden">
+              {categoryIcon(task.categoryId)}
+              <span className="truncate font-medium" title={task.filename}>
+                {task.filename}
+              </span>
+            </div>
+          );
+        },
+      }),
+      columnHelper.accessor("totalSize", {
+        header: "Size",
+        cell: (info) => (
+          <span className="tabular-nums text-[var(--text-secondary)]">
+            {formatBytes(info.getValue())}
+          </span>
+        ),
+      }),
+      columnHelper.accessor("status", {
+        header: "Status",
+        cell: (info) => {
+          const t = info.row.original;
+          const meta = statusMeta(t.status);
+          const pct =
+            t.totalSize && t.totalSize > 0
+              ? Math.min(100, (t.downloadedBytes / t.totalSize) * 100)
+              : t.status === "completed"
+                ? 100
+                : 0;
+          return (
+            <div className="flex items-center gap-2">
+              <div
+                className="relative h-2 w-16 shrink-0 overflow-hidden rounded-full"
+                style={{ backgroundColor: "var(--track-bg)" }}
+              >
+                <div
+                  className="h-full transition-[width] duration-150"
+                  style={{
+                    width: `${pct}%`,
+                    backgroundColor: meta.color,
+                  }}
+                />
+              </div>
+              <span
+                className="tabular-nums text-[12px] font-medium"
+                style={{ color: meta.color }}
+              >
+                {t.status === "running"
+                  ? formatPercent(t.downloadedBytes, t.totalSize)
+                  : t.status === "paused" && t.downloadedBytes > 0
+                    ? `Paused (${formatPercent(t.downloadedBytes, t.totalSize)})`
+                    : meta.label}
+              </span>
+            </div>
+          );
+        },
+      }),
+      columnHelper.accessor("etaSeconds", {
+        header: "Time left",
+        cell: (info) => (
+          <span className="tabular-nums text-[var(--text-secondary)]">
+            {info.row.original.status === "running"
+              ? formatEta(info.getValue())
+              : "--"}
+          </span>
+        ),
+      }),
+      columnHelper.accessor("speedBps", {
+        header: "Transfer rate",
+        cell: (info) => (
+          <span className="tabular-nums font-medium">
+            {info.row.original.status === "running"
+              ? formatSpeed(info.getValue())
+              : "--"}
+          </span>
+        ),
+      }),
+      columnHelper.accessor("categoryId", {
+        header: "Category",
+        cell: (info) => (
+          <span className="text-[var(--text-secondary)]">
+            {categoryMap.get(info.getValue()) ?? info.getValue()}
+          </span>
+        ),
+      }),
+      columnHelper.accessor("createdAt", {
+        header: "Added",
+        cell: (info) => (
+          <span className="tabular-nums text-[var(--text-muted)]">
+            {formatTimestamp(info.getValue())}
+          </span>
+        ),
+      }),
+    ],
+    [categoryMap],
+  );
+
+  const table = useReactTable({
+    data: tasks,
+    columns,
+    state: { sorting },
+    onSortingChange: setSorting,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+  });
+
+  const handleRowClick = (e: React.MouseEvent, id: string) => {
+    if (e.ctrlKey || e.metaKey) {
+      if (selectedTaskIds.includes(id)) {
+        onSelectChange(selectedTaskIds.filter((x) => x !== id));
+      } else {
+        onSelectChange([...selectedTaskIds, id]);
+      }
+    } else {
+      onSelectChange([id]);
+    }
+  };
+
+  return (
+    <div className="relative flex-1 overflow-auto">
+      <table className="w-full border-collapse text-left">
+        <thead
+          className="sticky top-0 z-10 border-b text-[12px] font-medium"
+          style={{
+            backgroundColor: "var(--bg-subtle)",
+            borderColor: "var(--border-subtle)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          {table.getHeaderGroups().map((hg) => (
+            <tr key={hg.id}>
+              {hg.headers.map((header) => (
+                <th
+                  key={header.id}
+                  onClick={header.column.getToggleSortingHandler()}
+                  className="cursor-pointer whitespace-nowrap px-3 py-2 hover:text-[var(--text-primary)]"
+                >
+                  <span className="inline-flex items-center gap-1">
+                    {flexRender(
+                      header.column.columnDef.header,
+                      header.getContext(),
+                    )}
+                    <ArrowUpDown size={11} className="opacity-45" />
+                  </span>
+                </th>
+              ))}
+            </tr>
+          ))}
+        </thead>
+        <tbody>
+          {table.getRowModel().rows.map((row) => {
+            const task = row.original;
+            const isSelected = selectedTaskIds.includes(task.id);
+            return (
+              <tr
+                key={row.id}
+                onClick={(e) => handleRowClick(e, task.id)}
+                onDoubleClick={() => {
+                  if (task.status === "completed") {
+                    onOpenFile(task.id);
+                  } else {
+                    onOpenProgress(task.id);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  if (!selectedTaskIds.includes(task.id)) {
+                    onSelectChange([task.id]);
+                  }
+                  setContextMenu({
+                    x: Math.min(e.clientX, window.innerWidth - 210),
+                    y: Math.min(e.clientY, window.innerHeight - 290),
+                    task,
+                  });
+                }}
+                className="cursor-default border-b transition-colors"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: isSelected
+                    ? "var(--bg-selected)"
+                    : "transparent",
+                }}
+              >
+                {row.getVisibleCells().map((cell) => (
+                  <td
+                    key={cell.id}
+                    className="max-w-[300px] whitespace-nowrap px-3 py-2"
+                  >
+                    {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                  </td>
+                ))}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+
+      {contextMenu && (
+        <div
+          className="fixed z-50 w-52 rounded-md border py-1 shadow-xl"
+          style={{
+            left: contextMenu.x,
+            top: contextMenu.y,
+            backgroundColor: "var(--bg-surface)",
+            borderColor: "var(--border-strong)",
+          }}
+        >
+          {contextMenu.task.status === "running" ? (
+            <ContextItem
+              icon={<Pause size={14} />}
+              label="Pause download"
+              onClick={() => onPause(contextMenu.task.id)}
+            />
+          ) : contextMenu.task.status !== "completed" ? (
+            <ContextItem
+              icon={<Play size={14} />}
+              label="Resume download"
+              onClick={() => onStart(contextMenu.task.id)}
+            />
+          ) : null}
+
+          <ContextItem
+            icon={<Activity size={14} />}
+            label="Progress details"
+            onClick={() => onOpenProgress(contextMenu.task.id)}
+          />
+
+          <div
+            className="my-1 border-t"
+            style={{ borderColor: "var(--border-subtle)" }}
+          />
+
+          {contextMenu.task.status === "completed" && (
+            <>
+              <ContextItem
+                icon={<ExternalLink size={14} />}
+                label="Open file"
+                onClick={() => onOpenFile(contextMenu.task.id)}
+              />
+              <ContextItem
+                icon={<ShieldCheck size={14} />}
+                label="Verify SHA-256"
+                onClick={() => onVerifySha256(contextMenu.task.id)}
+              />
+            </>
+          )}
+
+          <ContextItem
+            icon={<FolderOpen size={14} />}
+            label="Show in folder"
+            onClick={() => onRevealFolder(contextMenu.task.id)}
+          />
+          <ContextItem
+            icon={<Copy size={14} />}
+            label="Copy download URL"
+            onClick={() => navigator.clipboard.writeText(contextMenu.task.url)}
+          />
+
+          <div
+            className="my-1 border-t"
+            style={{ borderColor: "var(--border-subtle)" }}
+          />
+
+          <ContextItem
+            icon={<Trash2 size={14} />}
+            label="Remove from list"
+            onClick={() => onRemove(contextMenu.task.id, false)}
+          />
+          <ContextItem
+            icon={<Trash2 size={14} />}
+            label="Delete record and file"
+            danger
+            onClick={() => onRemove(contextMenu.task.id, true)}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ContextItem({
+  icon,
+  label,
+  onClick,
+  danger = false,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onClick: () => void;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
+      style={{ color: danger ? "var(--crimson)" : "var(--text-primary)" }}
+    >
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+}
