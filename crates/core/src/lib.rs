@@ -1,5 +1,6 @@
 //! VelocityDM core download engine — zero UI dependency.
 
+pub mod engine;
 pub mod error;
 pub mod events;
 pub mod file_writer;

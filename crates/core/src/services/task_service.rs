@@ -1,0 +1,691 @@
+use crate::error::CoreError;
+use crate::events::EngineEvent;
+use crate::file_writer::{meta_path_for, resolve_and_reserve_path, sanitize_filename, ResumeMeta};
+use crate::models::{
+    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, RemoteFile, Task, TaskId, TaskStatus,
+};
+use crate::packs::{DownloadRequest, ProgressReport};
+use crate::services::category_service::CategoryService;
+use crate::services::pack_registry::PackRegistry;
+use crate::speed_limiter::TokenBucketLimiter;
+use crate::storage::StateStore;
+use chrono::Utc;
+use md5::Md5;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, watch, Notify};
+use uuid::Uuid;
+
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(200);
+
+struct RunningHandle {
+    cancel_tx: watch::Sender<bool>,
+    done: Arc<Notify>,
+}
+
+pub struct TaskService {
+    store: Arc<StateStore>,
+    categories: Arc<CategoryService>,
+    packs: Arc<PackRegistry>,
+    events: broadcast::Sender<EngineEvent>,
+    global_limiter: Arc<TokenBucketLimiter>,
+    tasks: Mutex<HashMap<TaskId, Task>>,
+    running: Mutex<HashMap<TaskId, RunningHandle>>,
+}
+
+impl TaskService {
+    pub fn new(
+        store: Arc<StateStore>,
+        categories: Arc<CategoryService>,
+        packs: Arc<PackRegistry>,
+        events: broadcast::Sender<EngineEvent>,
+        global_limiter: Arc<TokenBucketLimiter>,
+    ) -> Result<Arc<Self>, CoreError> {
+        let mut map = HashMap::new();
+        for mut task in store.list_tasks()? {
+            // Normalize interrupted Running tasks from a previous crash into Paused
+            if task.status == TaskStatus::Running {
+                task.status = TaskStatus::Paused;
+                task.speed_bps = 0;
+                task.eta_seconds = None;
+                let _ = store.update_task(&task);
+            }
+            // Hydrate saved segment states if a .vdmmeta exists
+            if task.status != TaskStatus::Completed {
+                let meta_path = meta_path_for(&task.target_path());
+                if let Ok(meta) = ResumeMeta::load(&meta_path) {
+                    task.segments = meta.segments;
+                }
+            }
+            map.insert(task.id.clone(), task);
+        }
+
+        Ok(Arc::new(Self {
+            store,
+            categories,
+            packs,
+            events,
+            global_limiter,
+            tasks: Mutex::new(map),
+            running: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub async fn probe_url(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<RemoteFile, CoreError> {
+        let pack = self
+            .packs
+            .resolve_for_url(url)
+            .ok_or_else(|| CoreError::InvalidUrl(format!("unsupported URL scheme: {url}")))?;
+        pack.probe(url, headers).await
+    }
+
+    pub async fn add_task(
+        self: &Arc<Self>,
+        opts: AddTaskOptions,
+    ) -> Result<Task, CoreError> {
+        let pack = self
+            .packs
+            .resolve_for_url(&opts.url)
+            .ok_or_else(|| CoreError::InvalidUrl(format!("unsupported URL scheme: {}", opts.url)))?;
+
+        let settings = self.store.get_settings()?;
+
+        let probed = match opts.probed {
+            Some(p) => Some(p),
+            None => pack.probe(&opts.url, &opts.headers).await.ok(),
+        };
+
+        let raw_name = opts
+            .filename
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| probed.as_ref().map(|p| p.filename.clone()))
+            .unwrap_or_else(|| {
+                crate::transport::extract_filename(None, &opts.url)
+            });
+        let safe_name = sanitize_filename(&raw_name);
+
+        let category: Category = match opts.category_id.as_deref() {
+            Some(cid) => self
+                .categories
+                .get_by_id(cid)?
+                .unwrap_or_else(|| self.categories.match_category_for_filename(&safe_name)),
+            None => self.categories.match_category_for_filename(&safe_name),
+        };
+
+        let output_folder: PathBuf = opts
+            .output_folder
+            .clone()
+            .unwrap_or_else(|| self.categories.resolve_output_folder(&category, &settings.default_folder));
+
+        let policy = opts.conflict_policy.unwrap_or(settings.conflict_policy);
+        let reserved_path = resolve_and_reserve_path(&output_folder, &safe_name, policy)?;
+        let final_filename = reserved_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(safe_name);
+
+        let _ = self.store.add_recent_folder(&output_folder);
+
+        let now = Utc::now().timestamp();
+        let connections = opts
+            .connections
+            .unwrap_or(settings.default_connections)
+            .clamp(1, 32);
+
+        let task = Task {
+            id: format!("tsk_{}", Uuid::new_v4().simple()),
+            url: opts.url,
+            referer_url: opts.referer_url,
+            filename: final_filename,
+            output_folder,
+            category_id: category.id,
+            pack_id: pack.id().to_string(),
+            status: if opts.start_immediately {
+                TaskStatus::Waiting
+            } else {
+                TaskStatus::Paused
+            },
+            total_size: probed.as_ref().and_then(|p| p.file_size),
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_seconds: None,
+            supports_range: probed.as_ref().map(|p| p.supports_range).unwrap_or(false),
+            connections,
+            headers: opts.headers,
+            etag: probed.as_ref().and_then(|p| p.etag.clone()),
+            last_modified: probed.as_ref().and_then(|p| p.last_modified.clone()),
+            error_message: None,
+            checksums: BTreeMap::new(),
+            description: opts.description,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+            segments: Vec::new(),
+        };
+
+        self.store.insert_task(&task)?;
+        {
+            let mut guard = self.tasks.lock().expect("tasks lock poisoned");
+            guard.insert(task.id.clone(), task.clone());
+        }
+        let _ = self.events.send(EngineEvent::TaskAdded { task: task.clone() });
+
+        if opts.start_immediately {
+            self.start_task(&task.id).await?;
+        }
+
+        let latest = {
+            let guard = self.tasks.lock().expect("tasks lock poisoned");
+            guard.get(&task.id).cloned().unwrap_or(task)
+        };
+        Ok(latest)
+    }
+
+    pub async fn start_task(self: &Arc<Self>, id: &str) -> Result<(), CoreError> {
+        let settings = self.store.get_settings()?;
+
+        let (task, should_queue) = {
+            let running = self.running.lock().expect("running lock poisoned");
+            if running.contains_key(id) {
+                return Ok(());
+            }
+            let at_capacity = running.len() >= settings.max_concurrent_downloads.max(1);
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let t = tasks
+                .get_mut(id)
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            if t.status == TaskStatus::Completed {
+                return Ok(());
+            }
+            if at_capacity {
+                t.status = TaskStatus::Waiting;
+                t.error_message = None;
+                t.updated_at = Utc::now().timestamp();
+                self.store.update_task(t)?;
+                (t.clone(), true)
+            } else {
+                t.status = TaskStatus::Running;
+                t.error_message = None;
+                t.updated_at = Utc::now().timestamp();
+                self.store.update_task(t)?;
+                (t.clone(), false)
+            }
+        };
+
+        let _ = self.events.send(EngineEvent::TaskUpdated { task: task.clone() });
+        if should_queue {
+            return Ok(());
+        }
+
+        self.spawn_worker(task);
+        Ok(())
+    }
+
+    fn spawn_worker(self: &Arc<Self>, task: Task) {
+        let pack = match self
+            .packs
+            .get_by_id(&task.pack_id)
+            .or_else(|| self.packs.resolve_for_url(&task.url))
+        {
+            Some(p) => p,
+            None => {
+                self.mark_failed(&task.id, "No matching download pack".to_string());
+                return;
+            }
+        };
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let done = Arc::new(Notify::new());
+
+        {
+            let mut running = self.running.lock().expect("running lock poisoned");
+            running.insert(
+                task.id.clone(),
+                RunningHandle {
+                    cancel_tx,
+                    done: Arc::clone(&done),
+                },
+            );
+        }
+
+        let svc = Arc::clone(self);
+        let task_id = task.id.clone();
+        let last_emit = Arc::new(Mutex::new(Instant::now() - PROGRESS_THROTTLE));
+
+        let svc_cb = Arc::clone(self);
+        let tid_cb = task_id.clone();
+        let last_emit_cb = Arc::clone(&last_emit);
+
+        let on_progress = Arc::new(move |report: ProgressReport| {
+            let mut should_emit = false;
+            {
+                let mut ts = last_emit_cb.lock().expect("throttle lock poisoned");
+                if ts.elapsed() >= PROGRESS_THROTTLE {
+                    *ts = Instant::now();
+                    should_emit = true;
+                }
+            }
+
+            let status = {
+                let mut tasks = svc_cb.tasks.lock().expect("tasks lock poisoned");
+                if let Some(t) = tasks.get_mut(&tid_cb) {
+                    if t.status != TaskStatus::Running {
+                        return;
+                    }
+                    t.downloaded_bytes = report.downloaded_bytes;
+                    if report.total_size.is_some() {
+                        t.total_size = report.total_size;
+                    }
+                    t.speed_bps = report.speed_bps;
+                    t.eta_seconds = report.eta_seconds;
+                    t.supports_range = report.supports_range;
+                    t.segments = report.segments.clone();
+                    t.status
+                } else {
+                    return;
+                }
+            };
+
+            if should_emit {
+                let _ = svc_cb.events.send(EngineEvent::TaskProgress {
+                    task_id: tid_cb.clone(),
+                    status,
+                    downloaded_bytes: report.downloaded_bytes,
+                    total_size: report.total_size,
+                    speed_bps: report.speed_bps,
+                    eta_seconds: report.eta_seconds,
+                    segments: report.segments,
+                });
+            }
+        });
+
+        let req = DownloadRequest {
+            url: task.url.clone(),
+            target_path: task.target_path(),
+            headers: task.headers.clone(),
+            connections: task.connections,
+            speed_limiter: Arc::clone(&self.global_limiter),
+            cancel_rx,
+            on_progress,
+        };
+
+        tokio::spawn(async move {
+            let outcome = pack.run_download(req).await;
+
+            match outcome {
+                Ok(res) => {
+                    let completed_task = {
+                        let mut tasks = svc.tasks.lock().expect("tasks lock poisoned");
+                        if let Some(t) = tasks.get_mut(&task_id) {
+                            t.status = TaskStatus::Completed;
+                            t.total_size = Some(res.total_bytes);
+                            t.downloaded_bytes = res.total_bytes;
+                            t.speed_bps = 0;
+                            t.eta_seconds = Some(0);
+                            t.supports_range = res.supports_range;
+                            t.etag = res.etag.or(t.etag.clone());
+                            t.last_modified = res.last_modified.or(t.last_modified.clone());
+                            t.error_message = None;
+                            let now = Utc::now().timestamp();
+                            t.updated_at = now;
+                            t.completed_at = Some(now);
+                            let _ = svc.store.update_task(t);
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(t) = completed_task {
+                        let _ = svc.events.send(EngineEvent::TaskCompleted { task: t });
+                    }
+                }
+                Err(CoreError::Cancelled) => {
+                    let paused_task = {
+                        let mut tasks = svc.tasks.lock().expect("tasks lock poisoned");
+                        if let Some(t) = tasks.get_mut(&task_id) {
+                            let meta_path = meta_path_for(&t.target_path());
+                            if let Ok(meta) = ResumeMeta::load(&meta_path) {
+                                t.downloaded_bytes = meta
+                                    .segments
+                                    .iter()
+                                    .map(|s| s.downloaded_bytes())
+                                    .sum();
+                                t.segments = meta.segments;
+                            }
+                            t.status = TaskStatus::Paused;
+                            t.speed_bps = 0;
+                            t.eta_seconds = None;
+                            t.updated_at = Utc::now().timestamp();
+                            let _ = svc.store.update_task(t);
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(t) = paused_task {
+                        let _ = svc.events.send(EngineEvent::TaskUpdated { task: t });
+                    }
+                }
+                Err(err) => {
+                    svc.mark_failed(&task_id, err.to_string());
+                }
+            }
+
+            {
+                let mut running = svc.running.lock().expect("running lock poisoned");
+                running.remove(&task_id);
+            }
+            done.notify_waiters();
+
+            svc.promote_waiting_tasks();
+        });
+    }
+
+    fn mark_failed(&self, task_id: &str, msg: String) {
+        let failed_task = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            if let Some(t) = tasks.get_mut(task_id) {
+                t.status = TaskStatus::Failed;
+                t.speed_bps = 0;
+                t.eta_seconds = None;
+                t.error_message = Some(msg.clone());
+                t.updated_at = Utc::now().timestamp();
+                let _ = self.store.update_task(t);
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(t) = failed_task {
+            let _ = self.events.send(EngineEvent::TaskFailed {
+                task: t,
+                error: msg,
+            });
+        }
+    }
+
+    fn promote_waiting_tasks(self: &Arc<Self>) {
+        let max_concurrent = self
+            .store
+            .get_settings()
+            .map(|s| s.max_concurrent_downloads.max(1))
+            .unwrap_or(3);
+
+        let to_start: Vec<Task> = {
+            let running = self.running.lock().expect("running lock poisoned");
+            let available = max_concurrent.saturating_sub(running.len());
+            if available == 0 {
+                return;
+            }
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let mut waiting_ids: Vec<(i64, TaskId)> = tasks
+                .values()
+                .filter(|t| t.status == TaskStatus::Waiting && !running.contains_key(&t.id))
+                .map(|t| (t.created_at, t.id.clone()))
+                .collect();
+            waiting_ids.sort_by_key(|(ts, _)| *ts);
+
+            let mut out = Vec::new();
+            for (_, id) in waiting_ids.into_iter().take(available) {
+                if let Some(t) = tasks.get_mut(&id) {
+                    t.status = TaskStatus::Running;
+                    t.updated_at = Utc::now().timestamp();
+                    let _ = self.store.update_task(t);
+                    out.push(t.clone());
+                }
+            }
+            out
+        };
+
+        for task in to_start {
+            let _ = self.events.send(EngineEvent::TaskUpdated { task: task.clone() });
+            self.spawn_worker(task);
+        }
+    }
+
+    pub async fn pause_task(&self, id: &str) -> Result<(), CoreError> {
+        let handle_pair = {
+            let running = self.running.lock().expect("running lock poisoned");
+            running
+                .get(id)
+                .map(|h| (h.cancel_tx.clone(), Arc::clone(&h.done)))
+        };
+
+        if let Some((cancel_tx, done)) = handle_pair {
+            let notified = done.notified();
+            let _ = cancel_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+            return Ok(());
+        }
+
+        // Not actively running (e.g. Waiting or Queued): transition directly to Paused
+        let updated = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let t = tasks
+                .get_mut(id)
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            if matches!(t.status, TaskStatus::Waiting | TaskStatus::Queued | TaskStatus::Running) {
+                t.status = TaskStatus::Paused;
+                t.speed_bps = 0;
+                t.eta_seconds = None;
+                t.updated_at = Utc::now().timestamp();
+                self.store.update_task(t)?;
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(task) = updated {
+            let _ = self.events.send(EngineEvent::TaskUpdated { task });
+        }
+        Ok(())
+    }
+
+    pub async fn pause_all(&self) -> Result<(), CoreError> {
+        let ids: Vec<TaskId> = {
+            let tasks = self.tasks.lock().expect("tasks lock poisoned");
+            tasks
+                .values()
+                .filter(|t| {
+                    matches!(
+                        t.status,
+                        TaskStatus::Running | TaskStatus::Waiting | TaskStatus::Queued
+                    )
+                })
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        for id in ids {
+            let _ = self.pause_task(&id).await;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_task(&self, id: &str, delete_files: bool) -> Result<(), CoreError> {
+        // Stop cleanly first if active
+        let _ = self.pause_task(id).await;
+
+        let removed = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            tasks.remove(id)
+        }
+        .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+
+        self.store.delete_task(id)?;
+
+        let target = removed.target_path();
+        let meta = meta_path_for(&target);
+        ResumeMeta::remove_if_exists(&meta);
+
+        if delete_files {
+            let _ = std::fs::remove_file(&target);
+        } else if removed.status != TaskStatus::Completed {
+            // Clean up untouched 0-byte placeholder if user cancelled/removed unfinished task
+            if let Ok(md) = std::fs::metadata(&target) {
+                if md.len() == 0 {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+        }
+
+        let _ = self.events.send(EngineEvent::TaskRemoved {
+            task_id: id.to_string(),
+        });
+        Ok(())
+    }
+
+    pub async fn verify_checksum(
+        &self,
+        id: &str,
+        algo: ChecksumAlgorithm,
+    ) -> Result<String, CoreError> {
+        let target = {
+            let tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let t = tasks
+                .get(id)
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            t.target_path()
+        };
+
+        let digest_hex = tokio::task::spawn_blocking(move || compute_file_hash(&target, algo))
+            .await
+            .map_err(|e| CoreError::Other(e.to_string()))??;
+
+        let updated = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let t = tasks
+                .get_mut(id)
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            t.checksums.insert(algo, digest_hex.clone());
+            t.updated_at = Utc::now().timestamp();
+            self.store.update_task(t)?;
+            t.clone()
+        };
+
+        let _ = self.events.send(EngineEvent::TaskUpdated { task: updated });
+        Ok(digest_hex)
+    }
+
+    pub async fn relink_task(
+        &self,
+        id: &str,
+        new_url: &str,
+        new_headers: BTreeMap<String, String>,
+    ) -> Result<Task, CoreError> {
+        self.pause_task(id).await?;
+
+        let existing = {
+            let tasks = self.tasks.lock().expect("tasks lock poisoned");
+            tasks
+                .get(id)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?
+        };
+
+        let remote = self.probe_url(new_url, &new_headers).await?;
+        if !remote.supports_range {
+            return Err(CoreError::RelinkMismatch(
+                "new URL does not support Range requests for resuming".to_string(),
+            ));
+        }
+        if let Some(old_size) = existing.total_size.filter(|&s| s > 0) {
+            if remote.file_size != Some(old_size) {
+                return Err(CoreError::RelinkMismatch(format!(
+                    "file size mismatch: expected {old_size} bytes, got {:?}",
+                    remote.file_size
+                )));
+            }
+        }
+
+        // Update .vdmmeta ETag/Last-Modified so resuming from the new mirror keeps progress
+        let meta_path = meta_path_for(&existing.target_path());
+        if let Ok(mut meta) = ResumeMeta::load(&meta_path) {
+            meta.etag = remote.etag.clone();
+            meta.last_modified = remote.last_modified.clone();
+            meta.save_atomic(&meta_path)?;
+        }
+
+        let updated = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let t = tasks
+                .get_mut(id)
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            t.url = new_url.to_string();
+            if !new_headers.is_empty() {
+                t.headers = new_headers;
+            }
+            t.etag = remote.etag;
+            t.last_modified = remote.last_modified;
+            t.error_message = None;
+            t.status = TaskStatus::Paused;
+            t.updated_at = Utc::now().timestamp();
+            self.store.update_task(t)?;
+            t.clone()
+        };
+
+        let _ = self.events.send(EngineEvent::TaskUpdated {
+            task: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    pub fn list_tasks(&self) -> Result<Vec<Task>, CoreError> {
+        let tasks = self.tasks.lock().expect("tasks lock poisoned");
+        let mut out: Vec<Task> = tasks.values().cloned().collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(out)
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<Task>, CoreError> {
+        let tasks = self.tasks.lock().expect("tasks lock poisoned");
+        Ok(tasks.get(id).cloned())
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
+        self.store.get_settings()
+    }
+
+    pub fn save_settings(&self, settings: AppSettings) -> Result<(), CoreError> {
+        self.global_limiter.set_limit(settings.speed_limit_bps);
+        self.store.save_settings(&settings)
+    }
+}
+
+fn compute_file_hash(path: &std::path::Path, algo: ChecksumAlgorithm) -> Result<String, CoreError> {
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    match algo {
+        ChecksumAlgorithm::Sha256 => {
+            let mut hasher = Sha256::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(hex::encode(hasher.finalize()))
+        }
+        ChecksumAlgorithm::Md5 => {
+            let mut hasher = Md5::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(hex::encode(hasher.finalize()))
+        }
+    }
+}
