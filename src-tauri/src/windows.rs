@@ -1,4 +1,20 @@
+use std::sync::Arc;
+use tauri::window::Color;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use velocity_core::engine::Engine;
+
+fn window_bg_color(app: &AppHandle) -> Color {
+    let is_light = app
+        .try_state::<Arc<Engine>>()
+        .and_then(|eng| eng.get_settings().ok())
+        .map(|s| s.theme == "light")
+        .unwrap_or(false);
+    if is_light {
+        Color(245, 247, 250, 255) // #f5f7fa
+    } else {
+        Color(15, 20, 26, 255) // #0f141a
+    }
+}
 
 pub fn show_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -29,6 +45,7 @@ pub fn open_file_info(app: &AppHandle, initial_url: Option<&str>) -> Result<(), 
     WebviewWindowBuilder::new(app, "file-info", WebviewUrl::App(path.into()))
         .title("Download File Info — VelocityDM")
         .inner_size(580.0, 480.0)
+        .background_color(window_bg_color(app))
         .resizable(false)
         .center()
         .build()
@@ -53,6 +70,7 @@ pub fn open_progress(app: &AppHandle, task_id: &str) -> Result<(), String> {
         .title("Download Progress — VelocityDM")
         .inner_size(640.0, 540.0)
         .min_inner_size(540.0, 430.0)
+        .background_color(window_bg_color(app))
         .resizable(true)
         .center()
         .build()
@@ -74,6 +92,7 @@ pub fn toggle_drop_basket(app: &AppHandle) -> Result<bool, String> {
     )
     .title("VelocityDM Drop Basket")
     .inner_size(196.0, 96.0)
+    .background_color(window_bg_color(app))
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)

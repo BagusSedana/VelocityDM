@@ -21,10 +21,16 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => windows::show_main(app),
             "add_url" => {
-                let _ = windows::open_file_info(app, None);
+                let handle = app.clone();
+                std::thread::spawn(move || {
+                    let _ = windows::open_file_info(&handle, None);
+                });
             }
             "drop_basket" => {
-                let _ = windows::toggle_drop_basket(app);
+                let handle = app.clone();
+                std::thread::spawn(move || {
+                    let _ = windows::toggle_drop_basket(&handle);
+                });
             }
             "pause_all" => {
                 if let Some(engine) = app.try_state::<Arc<Engine>>() {

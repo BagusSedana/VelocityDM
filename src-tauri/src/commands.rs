@@ -358,16 +358,19 @@ pub fn reveal_in_explorer(
 }
 
 #[tauri::command]
-pub fn open_file_info_window(app: AppHandle, initial_url: Option<String>) -> Result<(), String> {
+pub async fn open_file_info_window(
+    app: AppHandle,
+    initial_url: Option<String>,
+) -> Result<(), String> {
     windows::open_file_info(&app, initial_url.as_deref())
 }
 
 #[tauri::command]
-pub fn open_progress_window(app: AppHandle, task_id: String) -> Result<(), String> {
+pub async fn open_progress_window(app: AppHandle, task_id: String) -> Result<(), String> {
     windows::open_progress(&app, &task_id)
 }
 
 #[tauri::command]
-pub fn toggle_drop_basket_window(app: AppHandle) -> Result<bool, String> {
+pub async fn toggle_drop_basket_window(app: AppHandle) -> Result<bool, String> {
     windows::toggle_drop_basket(&app)
 }
