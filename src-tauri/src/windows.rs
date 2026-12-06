@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub fn show_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -13,6 +13,9 @@ pub fn open_file_info(app: &AppHandle, initial_url: Option<&str>) -> Result<(), 
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
+        if let Some(u) = initial_url.filter(|s| !s.trim().is_empty()) {
+            let _ = existing.emit("file-info-url", u);
+        }
         return Ok(());
     }
 
@@ -25,7 +28,7 @@ pub fn open_file_info(app: &AppHandle, initial_url: Option<&str>) -> Result<(), 
 
     WebviewWindowBuilder::new(app, "file-info", WebviewUrl::App(path.into()))
         .title("Download File Info — VelocityDM")
-        .inner_size(580.0, 440.0)
+        .inner_size(580.0, 480.0)
         .resizable(false)
         .center()
         .build()
@@ -48,12 +51,35 @@ pub fn open_progress(app: &AppHandle, task_id: &str) -> Result<(), String> {
 
     WebviewWindowBuilder::new(app, &label, WebviewUrl::App(path.into()))
         .title("Download Progress — VelocityDM")
-        .inner_size(620.0, 520.0)
-        .min_inner_size(520.0, 420.0)
+        .inner_size(640.0, 540.0)
+        .min_inner_size(540.0, 430.0)
         .resizable(true)
         .center()
         .build()
         .map_err(|e| e.to_string())?;
 
     Ok(())
+}
+
+pub fn toggle_drop_basket(app: &AppHandle) -> Result<bool, String> {
+    if let Some(existing) = app.get_webview_window("drop-basket") {
+        let _ = existing.close();
+        return Ok(false);
+    }
+
+    WebviewWindowBuilder::new(
+        app,
+        "drop-basket",
+        WebviewUrl::App("index.html?window=drop-basket".into()),
+    )
+    .title("VelocityDM Drop Basket")
+    .inner_size(196.0, 96.0)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .build()
+    .map_err(|e| e.to_string())?;
+
+    Ok(true)
 }

@@ -4,8 +4,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AddTaskOptionsDto,
   AppSettingsDto,
+  BridgeStatusDto,
   CategoryDto,
   ChecksumAlgorithm,
+  DownloadQueueDto,
   EngineEventDto,
   RemoteFileDto,
   TaskDto,
@@ -14,9 +16,11 @@ import type {
 interface EngineStore {
   tasks: TaskDto[];
   categories: CategoryDto[];
+  queues: DownloadQueueDto[];
   settings: AppSettingsDto | null;
+  bridgeStatus: BridgeStatusDto;
   selectedTaskIds: string[];
-  activeFilter: string; // "all" | "unfinished" | "finished" | categoryId
+  activeFilter: string; // "all" | "unfinished" | "finished" | categoryId | "queue:<id>"
   searchQuery: string;
   theme: "dark" | "light";
   initialized: boolean;
@@ -31,16 +35,33 @@ interface EngineStore {
 
   probeUrl: (url: string, headers?: Record<string, string>) => Promise<RemoteFileDto>;
   addTask: (options: AddTaskOptionsDto) => Promise<TaskDto>;
+  addBatchTasks: (args: {
+    urls: string[];
+    outputFolder?: string | null;
+    categoryId?: string | null;
+    queueId?: string | null;
+    connections?: number | null;
+    startImmediately: boolean;
+  }) => Promise<TaskDto[]>;
   startTask: (id: string) => Promise<void>;
   pauseTask: (id: string) => Promise<void>;
   pauseAll: () => Promise<void>;
   removeTask: (id: string, deleteFiles: boolean) => Promise<void>;
+  setTaskSpeedLimit: (id: string, limitBps: number) => Promise<TaskDto>;
+  setGlobalSpeedLimit: (limitBps: number) => Promise<void>;
+  setTaskQueue: (id: string, queueId: string | null) => Promise<TaskDto>;
+  upsertQueue: (queue: DownloadQueueDto) => Promise<void>;
+  deleteQueue: (id: string) => Promise<void>;
+  startQueue: (id: string) => Promise<void>;
+  stopQueue: (id: string) => Promise<void>;
+  upsertCategory: (category: CategoryDto) => Promise<void>;
   verifyChecksum: (id: string, algorithm: ChecksumAlgorithm) => Promise<string>;
   relinkTask: (id: string, newUrl: string) => Promise<TaskDto>;
   openFile: (id: string) => Promise<void>;
   revealInExplorer: (id: string) => Promise<void>;
   openFileInfoWindow: (initialUrl?: string) => Promise<void>;
   openProgressWindow: (taskId: string) => Promise<void>;
+  toggleDropBasketWindow: () => Promise<boolean>;
   resolveCategoryFolder: (categoryId: string) => Promise<string>;
   listRecentFolders: () => Promise<string[]>;
   saveSettings: (settings: AppSettingsDto) => Promise<void>;
@@ -61,7 +82,9 @@ function applyThemeClass(theme: "dark" | "light") {
 export const useEngineStore = create<EngineStore>((set, get) => ({
   tasks: [],
   categories: [],
+  queues: [],
   settings: null,
+  bridgeStatus: { listeningPort: null, connectedClients: 0 },
   selectedTaskIds: [],
   activeFilter: "all",
   searchQuery: "",
@@ -74,11 +97,17 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
     if (initInFlight) return initInFlight;
     initInFlight = (async () => {
       try {
-        const [tasks, categories, settings] = await Promise.all([
-          invoke<TaskDto[]>("list_tasks"),
-          invoke<CategoryDto[]>("list_categories"),
-          invoke<AppSettingsDto>("get_settings"),
-        ]);
+        const [tasks, categories, settings, queues, bridgeStatus] =
+          await Promise.all([
+            invoke<TaskDto[]>("list_tasks"),
+            invoke<CategoryDto[]>("list_categories"),
+            invoke<AppSettingsDto>("get_settings"),
+            invoke<DownloadQueueDto[]>("list_queues").catch(() => []),
+            invoke<BridgeStatusDto>("get_bridge_status").catch(() => ({
+              listeningPort: null,
+              connectedClients: 0,
+            })),
+          ]);
 
         const resolvedTheme: "dark" | "light" =
           settings.theme === "light" ? "light" : "dark";
@@ -87,7 +116,12 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
         set({
           tasks,
           categories,
+          queues: queues ?? [],
           settings,
+          bridgeStatus: bridgeStatus ?? {
+            listeningPort: null,
+            connectedClients: 0,
+          },
           theme: resolvedTheme,
           initialized: true,
         });
@@ -106,11 +140,6 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
                   };
                 case "taskUpdated":
                 case "taskCompleted":
-                  return {
-                    tasks: state.tasks.map((t) =>
-                      t.id === payload.task.id ? payload.task : t,
-                    ),
-                  };
                 case "taskFailed":
                   return {
                     tasks: state.tasks.map((t) =>
@@ -142,6 +171,15 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
                   };
                 case "categoriesUpdated":
                   return { categories: payload.categories };
+                case "queuesUpdated":
+                  return { queues: payload.queues };
+                case "bridgeStatusChanged":
+                  return {
+                    bridgeStatus: {
+                      listeningPort: payload.listeningPort,
+                      connectedClients: payload.connectedClients,
+                    },
+                  };
                 default:
                   return state;
               }
@@ -177,6 +215,16 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
 
   addTask: (options) => invoke<TaskDto>("add_task", { options }),
 
+  addBatchTasks: (args) =>
+    invoke<TaskDto[]>("add_batch_tasks", {
+      urls: args.urls,
+      outputFolder: args.outputFolder ?? null,
+      categoryId: args.categoryId ?? null,
+      queueId: args.queueId ?? null,
+      connections: args.connections ?? null,
+      startImmediately: args.startImmediately,
+    }),
+
   startTask: async (id) => {
     try {
       await invoke("start_task", { id });
@@ -204,6 +252,74 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
   removeTask: async (id, deleteFiles) => {
     try {
       await invoke("remove_task", { id, deleteFiles });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+    }
+  },
+
+  setTaskSpeedLimit: async (id, limitBps) => {
+    try {
+      return await invoke<TaskDto>("set_task_speed_limit", { id, limitBps });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+      throw err;
+    }
+  },
+
+  setGlobalSpeedLimit: async (limitBps) => {
+    try {
+      await invoke("set_global_speed_limit", { limitBps });
+      const cur = get().settings;
+      if (cur) set({ settings: { ...cur, speedLimitBps: limitBps } });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+    }
+  },
+
+  setTaskQueue: async (id, queueId) => {
+    try {
+      return await invoke<TaskDto>("set_task_queue", { id, queueId });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+      throw err;
+    }
+  },
+
+  upsertQueue: async (queue) => {
+    try {
+      await invoke("upsert_queue", { queue });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+    }
+  },
+
+  deleteQueue: async (id) => {
+    try {
+      await invoke("delete_queue", { id });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+    }
+  },
+
+  startQueue: async (id) => {
+    try {
+      await invoke("start_queue", { id });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+    }
+  },
+
+  stopQueue: async (id) => {
+    try {
+      await invoke("stop_queue", { id });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+    }
+  },
+
+  upsertCategory: async (category) => {
+    try {
+      await invoke("upsert_category", { category });
     } catch (err) {
       set({ errorBanner: String(err) });
     }
@@ -259,6 +375,8 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
     }
   },
 
+  toggleDropBasketWindow: () => invoke<boolean>("toggle_drop_basket_window"),
+
   resolveCategoryFolder: (categoryId) =>
     invoke<string>("resolve_category_folder", { categoryId }),
 
@@ -267,7 +385,11 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
   saveSettings: async (settings) => {
     try {
       await invoke("save_settings", { settings });
-      set({ settings });
+      applyThemeClass(settings.theme === "light" ? "light" : "dark");
+      set({
+        settings,
+        theme: settings.theme === "light" ? "light" : "dark",
+      });
     } catch (err) {
       set({ errorBanner: String(err) });
     }

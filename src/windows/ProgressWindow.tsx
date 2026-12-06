@@ -23,24 +23,36 @@ import {
 export function ProgressWindow({ taskId }: { taskId: string }) {
   const {
     tasks,
+    initialized,
     init,
     startTask,
     pauseTask,
     openFile,
     revealInExplorer,
     verifyChecksum,
+    setTaskSpeedLimit,
   } = useEngineStore();
 
-  const [tab, setTab] = useState<"status" | "checksum">("status");
+  const [tab, setTab] = useState<"status" | "limiter" | "checksum">("status");
   const [showDetails, setShowDetails] = useState(true);
   const [hashing, setHashing] = useState<"sha256" | "md5" | null>(null);
   const [copiedAlgo, setCopiedAlgo] = useState<string | null>(null);
+  const [limitKbInput, setLimitKbInput] = useState("");
 
   useEffect(() => {
     void init();
   }, [init]);
 
   const task = tasks.find((t) => t.id === taskId) ?? null;
+
+  const taskSpeedLimitBps = task?.speedLimitBps;
+  useEffect(() => {
+    if (taskSpeedLimitBps !== undefined) {
+      setLimitKbInput(
+        taskSpeedLimitBps > 0 ? String(Math.round(taskSpeedLimitBps / 1024)) : "",
+      );
+    }
+  }, [task?.id, taskSpeedLimitBps]);
 
   useEffect(() => {
     if (!task) return;
@@ -54,8 +66,20 @@ export function ProgressWindow({ taskId }: { taskId: string }) {
 
   if (!task) {
     return (
-      <div className="flex h-screen items-center justify-center text-[var(--text-secondary)]">
-        Loading download status...
+      <div className="flex h-screen flex-col items-center justify-center gap-3 text-[var(--text-secondary)]">
+        <span>
+          {initialized ? "This download was removed." : "Loading download status..."}
+        </span>
+        {initialized && (
+          <button
+            type="button"
+            onClick={() => void getCurrentWindow().close()}
+            className="rounded-md border px-3 py-1 text-[12px]"
+            style={{ borderColor: "var(--border-strong)" }}
+          >
+            Close window
+          </button>
+        )}
       </div>
     );
   }
@@ -99,6 +123,11 @@ export function ProgressWindow({ taskId }: { taskId: string }) {
           active={tab === "status"}
           label="Download status"
           onClick={() => setTab("status")}
+        />
+        <TabButton
+          active={tab === "limiter"}
+          label="Speed limiter"
+          onClick={() => setTab("limiter")}
         />
         <TabButton
           active={tab === "checksum"}
@@ -273,6 +302,77 @@ export function ProgressWindow({ taskId }: { taskId: string }) {
               </div>
             )}
           </div>
+        ) : tab === "limiter" ? (
+          <div className="space-y-4">
+            <div
+              className="rounded-md border p-4 space-y-3"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
+              <div className="font-semibold">Live per-download speed limiter</div>
+              <p className="text-[12px] text-[var(--text-secondary)]">
+                Adjust maximum transfer speed for this download in real time without pausing active connections.
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  value={limitKbInput}
+                  onChange={(e) => setLimitKbInput(e.target.value)}
+                  placeholder="0 = Unlimited"
+                  className="w-40 rounded-md border px-2.5 py-1.5 text-[12.5px] tabular-nums"
+                  style={{
+                    backgroundColor: "var(--bg-canvas)",
+                    borderColor: "var(--border-strong)",
+                  }}
+                />
+                <span className="text-[12px] text-[var(--text-secondary)]">KB/sec</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void setTaskSpeedLimit(
+                      task.id,
+                      Math.max(0, Number(limitKbInput) || 0) * 1024,
+                    )
+                  }
+                  className="rounded-md px-3.5 py-1.5 text-[12px] font-semibold text-white"
+                  style={{ backgroundColor: "var(--accent)" }}
+                >
+                  Apply limit
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2 pt-1">
+                {[
+                  { label: "Unlimited", bps: 0 },
+                  { label: "256 KB/s", bps: 256 * 1024 },
+                  { label: "1 MB/s", bps: 1024 * 1024 },
+                  { label: "5 MB/s", bps: 5 * 1024 * 1024 },
+                  { label: "10 MB/s", bps: 10 * 1024 * 1024 },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => void setTaskSpeedLimit(task.id, preset.bps)}
+                    className="rounded border px-2.5 py-1 text-[12px] hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor:
+                        task.speedLimitBps === preset.bps
+                          ? "var(--accent)"
+                          : "var(--border-strong)",
+                      color:
+                        task.speedLimitBps === preset.bps
+                          ? "var(--accent)"
+                          : "var(--text-primary)",
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="space-y-3">
             <div
@@ -284,7 +384,9 @@ export function ProgressWindow({ taskId }: { taskId: string }) {
             >
               <div className="text-[var(--text-secondary)]">Output path</div>
               <div className="font-mono text-[12px] break-all select-text">
-                {task.outputFolder}\{task.filename}
+                {task.outputFolder.replace(/[\\/]$/, "")}
+                {task.outputFolder.includes("/") ? "/" : "\\"}
+                {task.filename}
               </div>
               {task.etag && (
                 <div className="pt-1 text-[12px] text-[var(--text-secondary)]">
@@ -374,15 +476,19 @@ export function ProgressWindow({ taskId }: { taskId: string }) {
           borderColor: "var(--border-subtle)",
         }}
       >
-        <button
-          type="button"
-          onClick={() => setShowDetails((v) => !v)}
-          className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[12px] hover:bg-[var(--bg-hover)]"
-          style={{ borderColor: "var(--border-strong)" }}
-        >
-          {showDetails ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          {showDetails ? "Hide details" : "Show details"}
-        </button>
+        <div>
+          {tab === "status" && (
+            <button
+              type="button"
+              onClick={() => setShowDetails((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[12px] hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: "var(--border-strong)" }}
+            >
+              {showDetails ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              {showDetails ? "Hide details" : "Show details"}
+            </button>
+          )}
+        </div>
 
         <div className="flex items-center gap-2">
           {task.status === "completed" ? (

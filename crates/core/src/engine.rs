@@ -16,6 +16,7 @@ use crate::storage::StateStore;
 use crate::transport::ReqwestTransport;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 
@@ -26,6 +27,7 @@ pub struct Engine {
     queue_service: Arc<QueueService>,
     events_tx: broadcast::Sender<EngineEvent>,
     scheduler_stop_tx: watch::Sender<bool>,
+    scheduler_started: AtomicBool,
     bridge: Mutex<Option<Arc<BrowserBridgeService>>>,
     bridge_status: Mutex<(Option<u16>, usize)>,
 }
@@ -65,10 +67,12 @@ impl Engine {
         )?;
 
         let (scheduler_stop_tx, scheduler_stop_rx) = watch::channel(false);
-        // Spawn queue/scheduler background observer when a Tokio runtime is active
-        if tokio::runtime::Handle::try_current().is_ok() {
+        let scheduler_started = if tokio::runtime::Handle::try_current().is_ok() {
             queue_service.spawn_scheduler(scheduler_stop_rx);
-        }
+            true
+        } else {
+            false
+        };
 
         Ok(Arc::new(Self {
             store,
@@ -77,13 +81,17 @@ impl Engine {
             queue_service,
             events_tx,
             scheduler_stop_tx,
+            scheduler_started: AtomicBool::new(scheduler_started),
             bridge: Mutex::new(None),
             bridge_status: Mutex::new((None, 0)),
         }))
     }
 
     pub async fn start_background_services(self: &Arc<Self>) {
-        // Ensure scheduler is running if Engine::open was called outside Tokio runtime
+        if !self.scheduler_started.swap(true, Ordering::SeqCst) {
+            let rx = self.scheduler_stop_tx.subscribe();
+            self.queue_service.spawn_scheduler(rx);
+        }
         let settings = self.get_settings().unwrap_or_default();
         if settings.browser_bridge_enabled {
             let has_bridge = self.bridge.lock().expect("bridge lock").is_some();

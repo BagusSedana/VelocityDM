@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   FolderOpen,
@@ -17,6 +18,7 @@ import { formatBytes } from "@/utils/format";
 export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
   const {
     categories,
+    queues,
     settings,
     init,
     probeUrl,
@@ -28,6 +30,7 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
   const [url, setUrl] = useState(initialUrl ?? "");
   const [filename, setFilename] = useState("");
   const [categoryId, setCategoryId] = useState("");
+  const [queueId, setQueueId] = useState("");
   const [outputFolder, setOutputFolder] = useState("");
   const [recentFolders, setRecentFolders] = useState<string[]>([]);
   const [connections, setConnections] = useState(8);
@@ -98,6 +101,23 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialUrl, categories.length]);
 
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<string>("file-info-url", (event) => {
+      const next = event.payload?.trim();
+      if (next) {
+        setUrl(next);
+        void runProbe(next);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [categories]);
+
   const handleCategoryChange = async (newCatId: string) => {
     setCategoryId(newCatId);
     if (!newCatId) {
@@ -133,6 +153,7 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
         filename: filename.trim() || null,
         outputFolder: outputFolder.trim() || null,
         categoryId: categoryId || null,
+        queueId: queueId || null,
         connections,
         description: description.trim(),
         startImmediately,
@@ -198,9 +219,9 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
           </div>
         </div>
 
-        {/* Category & Connections Row */}
+        {/* Category, Queue & Connections Row */}
         <div className="grid grid-cols-3 gap-3">
-          <div className="col-span-2">
+          <div>
             <label className="mb-1 block text-[12px] font-medium text-[var(--text-secondary)]">
               Category
             </label>
@@ -217,6 +238,27 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
               {categories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-[12px] font-medium text-[var(--text-secondary)]">
+              Queue
+            </label>
+            <select
+              value={queueId}
+              onChange={(e) => setQueueId(e.target.value)}
+              className="w-full rounded-md border px-2.5 py-1.5 text-[12.5px] outline-none"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-strong)",
+              }}
+            >
+              <option value="">None (Direct)</option>
+              {queues.map((q) => (
+                <option key={q.id} value={q.id}>
+                  {q.name}
                 </option>
               ))}
             </select>

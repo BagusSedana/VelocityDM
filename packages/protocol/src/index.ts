@@ -20,6 +20,8 @@ export type ConflictPolicy = "ask" | "autoRename" | "overwriteToTrash";
 
 export type ChecksumAlgorithm = "sha256" | "md5";
 
+export type PostQueueAction = "none" | "exitApp" | "sleep" | "hibernate" | "shutdown";
+
 export interface SegmentDto {
   index: number;
   start: number;
@@ -48,6 +50,23 @@ export interface CategoryDto {
   isBuiltin: boolean;
 }
 
+export interface DownloadQueueDto {
+  id: string;
+  name: string;
+  maxConcurrent: number;
+  scheduleEnabled: boolean;
+  startTimeHhmm: string | null;
+  stopTimeHhmm: string | null;
+  postAction: PostQueueAction;
+  isRunning: boolean;
+  isBuiltin: boolean;
+}
+
+export interface BridgeStatusDto {
+  listeningPort: number | null;
+  connectedClients: number;
+}
+
 export interface TaskDto {
   id: string;
   url: string;
@@ -55,11 +74,13 @@ export interface TaskDto {
   filename: string;
   outputFolder: string;
   categoryId: string;
+  queueId: string | null;
   packId: string;
   status: TaskStatus;
   totalSize: number | null;
   downloadedBytes: number;
   speedBps: number;
+  speedLimitBps: number;
   etaSeconds: number | null;
   supportsRange: boolean;
   connections: number;
@@ -81,7 +102,9 @@ export interface AddTaskOptionsDto {
   filename?: string | null;
   outputFolder?: string | null;
   categoryId?: string | null;
+  queueId?: string | null;
   connections?: number | null;
+  speedLimitBps?: number | null;
   headers?: Record<string, string>;
   description?: string;
   conflictPolicy?: ConflictPolicy | null;
@@ -96,6 +119,12 @@ export interface AppSettingsDto {
   conflictPolicy: ConflictPolicy;
   speedLimitBps: number;
   theme: "system" | "light" | "dark" | string;
+  clipboardMonitorEnabled: boolean;
+  minimizeToTrayOnClose: boolean;
+  githubMirrorPrefix: string;
+  browserBridgeEnabled: boolean;
+  pairingCode: string;
+  bridgeToken: string;
 }
 
 export type EngineEventDto =
@@ -114,4 +143,15 @@ export type EngineEventDto =
   | { type: "taskCompleted"; task: TaskDto }
   | { type: "taskFailed"; task: TaskDto; error: string }
   | { type: "taskRemoved"; taskId: string }
-  | { type: "categoriesUpdated"; categories: CategoryDto[] };
+  | { type: "categoriesUpdated"; categories: CategoryDto[] }
+  | { type: "queuesUpdated"; queues: DownloadQueueDto[] }
+  | {
+      type: "bridgeStatusChanged";
+      listeningPort: number | null;
+      connectedClients: number;
+    }
+  | {
+      type: "postQueueActionTriggered";
+      queueId: string;
+      action: PostQueueAction;
+    };

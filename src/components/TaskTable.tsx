@@ -24,7 +24,7 @@ import {
   Copy,
   ArrowUpDown,
 } from "lucide-react";
-import type { CategoryDto, TaskDto, TaskStatus } from "@protocol/index";
+import type { CategoryDto, DownloadQueueDto, TaskDto, TaskStatus } from "@protocol/index";
 import {
   formatBytes,
   formatEta,
@@ -36,11 +36,13 @@ import {
 interface TaskTableProps {
   tasks: TaskDto[];
   categories: CategoryDto[];
+  queues: DownloadQueueDto[];
   selectedTaskIds: string[];
   onSelectChange: (ids: string[]) => void;
   onStart: (id: string) => void;
   onPause: (id: string) => void;
   onRemove: (id: string, deleteFiles: boolean) => void;
+  onAssignQueue: (id: string, queueId: string | null) => void;
   onOpenFile: (id: string) => void;
   onRevealFolder: (id: string) => void;
   onOpenProgress: (id: string) => void;
@@ -87,11 +89,13 @@ function statusMeta(status: TaskStatus): { label: string; color: string } {
 export function TaskTable({
   tasks,
   categories,
+  queues,
   selectedTaskIds,
   onSelectChange,
   onStart,
   onPause,
   onRemove,
+  onAssignQueue,
   onOpenFile,
   onRevealFolder,
   onOpenProgress,
@@ -228,6 +232,7 @@ export function TaskTable({
   const table = useReactTable({
     data: tasks,
     columns,
+    getRowId: (row) => row.id,
     state: { sorting },
     onSortingChange: setSorting,
     getCoreRowModel: getCoreRowModel(),
@@ -335,7 +340,9 @@ export function TaskTable({
             borderColor: "var(--border-strong)",
           }}
         >
-          {contextMenu.task.status === "running" ? (
+          {contextMenu.task.status === "running" ||
+          contextMenu.task.status === "waiting" ||
+          contextMenu.task.status === "queued" ? (
             <ContextItem
               icon={<Pause size={14} />}
               label="Pause download"
@@ -354,6 +361,27 @@ export function TaskTable({
             label="Progress details"
             onClick={() => onOpenProgress(contextMenu.task.id)}
           />
+
+          {queues.length > 0 && contextMenu.task.status !== "completed" && (
+            <>
+              <div
+                className="my-1 border-t"
+                style={{ borderColor: "var(--border-subtle)" }}
+              />
+              {queues.map((q) => (
+                <ContextItem
+                  key={q.id}
+                  icon={<Play size={12} className="opacity-60" />}
+                  label={
+                    contextMenu.task.queueId === q.id
+                      ? `In queue: ${q.name}`
+                      : `Move to ${q.name}`
+                  }
+                  onClick={() => onAssignQueue(contextMenu.task.id, q.id)}
+                />
+              ))}
+            </>
+          )}
 
           <div
             className="my-1 border-t"

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus,
   Play,
@@ -21,10 +21,19 @@ import {
   Activity,
   Link2,
   X,
+  ListPlus,
+  CalendarClock,
+  Settings,
+  Gauge,
+  PictureInPicture2,
+  Square,
 } from "lucide-react";
 import { useEngineStore } from "@/stores/useEngineStore";
 import { TaskTable } from "@/components/TaskTable";
 import { SegmentBar } from "@/components/SegmentBar";
+import { BatchModal } from "@/components/BatchModal";
+import { SchedulerModal } from "@/components/SchedulerModal";
+import { SettingsModal } from "@/components/SettingsModal";
 import { formatBytes, formatPercent, formatSpeed } from "@/utils/format";
 
 function sidebarCategoryIcon(id: string) {
@@ -45,11 +54,18 @@ function sidebarCategoryIcon(id: string) {
   }
 }
 
+const CLIPBOARD_EXTS = new Set([
+  "zip", "rar", "7z", "tar", "gz", "zst", "exe", "msi", "iso", "apk",
+  "mp4", "mkv", "webm", "mov", "m3u8", "mp3", "flac", "pdf",
+]);
+
 export function MainWindow() {
   const {
     tasks,
     categories,
+    queues,
     settings,
+    bridgeStatus,
     selectedTaskIds,
     activeFilter,
     searchQuery,
@@ -65,22 +81,32 @@ export function MainWindow() {
     pauseTask,
     pauseAll,
     removeTask,
+    setTaskQueue,
+    startQueue,
+    stopQueue,
+    setGlobalSpeedLimit,
     verifyChecksum,
     relinkTask,
     openFile,
     revealInExplorer,
     openFileInfoWindow,
     openProgressWindow,
+    toggleDropBasketWindow,
   } = useEngineStore();
 
   const [relinkUrl, setRelinkUrl] = useState("");
   const [relinkOpen, setRelinkOpen] = useState(false);
   const [relinkBusy, setRelinkBusy] = useState(false);
+  const [showBatch, setShowBatch] = useState(false);
+  const [showScheduler, setShowScheduler] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const lastClipboardRef = useRef<string>("");
 
   useEffect(() => {
     void init();
   }, [init]);
 
+  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
@@ -92,16 +118,48 @@ export function MainWindow() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [openFileInfoWindow]);
 
+  // Optional Clipboard URL monitor when enabled in settings
+  useEffect(() => {
+    if (!settings?.clipboardMonitorEnabled) return;
+    const timer = setInterval(() => {
+      if (!document.hasFocus()) return;
+      void navigator.clipboard
+        .readText()
+        .then((raw) => {
+          const text = raw.trim();
+          if (
+            !text ||
+            text === lastClipboardRef.current ||
+            (!text.startsWith("http://") && !text.startsWith("https://"))
+          ) {
+            return;
+          }
+          const cleanPath = text.split("?")[0];
+          const ext = cleanPath.includes(".")
+            ? cleanPath.split(".").pop()!.toLowerCase()
+            : "";
+          if (CLIPBOARD_EXTS.has(ext)) {
+            lastClipboardRef.current = text;
+            void openFileInfoWindow(text);
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [settings?.clipboardMonitorEnabled, openFileInfoWindow]);
+
   const counts = useMemo(() => {
     const byCat: Record<string, number> = {};
+    const byQueue: Record<string, number> = {};
     let unfinished = 0;
     let finished = 0;
     for (const t of tasks) {
       byCat[t.categoryId] = (byCat[t.categoryId] ?? 0) + 1;
+      if (t.queueId) byQueue[t.queueId] = (byQueue[t.queueId] ?? 0) + 1;
       if (t.status === "completed") finished++;
       else unfinished++;
     }
-    return { all: tasks.length, unfinished, finished, byCat };
+    return { all: tasks.length, unfinished, finished, byCat, byQueue };
   }, [tasks]);
 
   const filteredTasks = useMemo(() => {
@@ -109,7 +167,10 @@ export function MainWindow() {
     return tasks.filter((t) => {
       if (activeFilter === "unfinished" && t.status === "completed") return false;
       if (activeFilter === "finished" && t.status !== "completed") return false;
-      if (
+      if (activeFilter.startsWith("queue:")) {
+        const qid = activeFilter.slice("queue:".length);
+        if (t.queueId !== qid) return false;
+      } else if (
         activeFilter !== "all" &&
         activeFilter !== "unfinished" &&
         activeFilter !== "finished" &&
@@ -138,6 +199,14 @@ export function MainWindow() {
     () => tasks.filter((t) => t.status === "running"),
     [tasks],
   );
+  const hasStoppable = useMemo(
+    () =>
+      tasks.some(
+        (t) =>
+          t.status === "running" || t.status === "waiting" || t.status === "queued",
+      ),
+    [tasks],
+  );
   const aggregateSpeed = useMemo(
     () => activeRunning.reduce((acc, t) => acc + t.speedBps, 0),
     [activeRunning],
@@ -153,7 +222,11 @@ export function MainWindow() {
 
   const handlePauseSelected = () => {
     for (const t of selectedTasks) {
-      if (t.status === "running" || t.status === "waiting" || t.status === "queued") {
+      if (
+        t.status === "running" ||
+        t.status === "waiting" ||
+        t.status === "queued"
+      ) {
         void pauseTask(t.id);
       }
     }
@@ -188,11 +261,20 @@ export function MainWindow() {
     }
   };
 
+  const cycleQuickSpeedLimit = () => {
+    const cur = settings?.speedLimitBps ?? 0;
+    const steps = [0, 512 * 1024, 2 * 1024 * 1024, 10 * 1024 * 1024];
+    const nextIdx = (steps.findIndex((s) => s >= cur) + 1) % steps.length;
+    void setGlobalSpeedLimit(steps[nextIdx]);
+  };
+
+  const limitBps = settings?.speedLimitBps ?? 0;
+
   return (
     <div className="flex h-screen flex-col">
       {/* Top IDM Action Toolbar */}
       <header
-        className="flex items-center justify-between border-b px-3 py-2"
+        className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2"
         style={{
           backgroundColor: "var(--bg-surface)",
           borderColor: "var(--border-subtle)",
@@ -205,6 +287,12 @@ export function MainWindow() {
             label="Add URL"
             title="Add new download (Ctrl+N)"
             onClick={() => void openFileInfoWindow()}
+          />
+          <ToolbarButton
+            icon={<ListPlus size={15} />}
+            label="Batch"
+            title="Batch download with ranges [001-050] or URL list"
+            onClick={() => setShowBatch(true)}
           />
           <ToolbarDivider />
           <ToolbarButton
@@ -233,7 +321,7 @@ export function MainWindow() {
           <ToolbarButton
             icon={<OctagonX size={15} />}
             label="Stop all"
-            disabled={activeRunning.length === 0}
+            disabled={!hasStoppable}
             onClick={() => void pauseAll()}
           />
           <ToolbarDivider />
@@ -249,15 +337,35 @@ export function MainWindow() {
             disabled={counts.finished === 0}
             onClick={handleClearCompleted}
           />
+          <ToolbarDivider />
           <ToolbarButton
-            icon={<Activity size={15} />}
-            label="Details"
-            disabled={!primaryTask}
-            onClick={() => primaryTask && void openProgressWindow(primaryTask.id)}
+            icon={<CalendarClock size={15} />}
+            label="Scheduler"
+            onClick={() => setShowScheduler(true)}
+          />
+          <ToolbarButton
+            icon={<Settings size={15} />}
+            label="Options"
+            onClick={() => setShowSettings(true)}
           />
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={cycleQuickSpeedLimit}
+            title="Click to cycle global speed limit"
+            className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12px] tabular-nums hover:bg-[var(--bg-hover)]"
+            style={{
+              backgroundColor: limitBps > 0 ? "var(--accent-soft)" : "var(--bg-subtle)",
+              borderColor: limitBps > 0 ? "var(--accent)" : "var(--border-subtle)",
+              color: limitBps > 0 ? "var(--accent)" : "var(--text-secondary)",
+            }}
+          >
+            <Gauge size={13} />
+            {limitBps > 0 ? `Limit: ${formatSpeed(limitBps)}` : "Limit: Off"}
+          </button>
+
           <div
             className="flex items-center gap-1.5 rounded-md border px-2.5 py-1"
             style={{
@@ -271,7 +379,7 @@ export function MainWindow() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search downloads..."
-              className="w-48 bg-transparent text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
+              className="w-40 bg-transparent text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
             />
             {searchQuery && (
               <button
@@ -283,6 +391,17 @@ export function MainWindow() {
               </button>
             )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => void toggleDropBasketWindow()}
+            title="Toggle floating Drop Basket"
+            className="flex h-8 w-8 items-center justify-center rounded-md border hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <PictureInPicture2 size={15} />
+          </button>
+
           <button
             type="button"
             onClick={toggleTheme}
@@ -317,9 +436,9 @@ export function MainWindow() {
 
       {/* Main Split Body */}
       <div className="flex min-h-0 flex-1">
-        {/* Left Sidebar: Views & IDM Categories */}
+        {/* Left Sidebar: Views, Categories & Queues */}
         <aside
-          className="flex w-52 shrink-0 flex-col border-r py-2"
+          className="flex w-54 shrink-0 flex-col border-r py-2"
           style={{
             backgroundColor: "var(--bg-surface)",
             borderColor: "var(--border-subtle)",
@@ -350,14 +469,14 @@ export function MainWindow() {
           </div>
 
           <div
-            className="mx-3 my-2.5 border-t"
+            className="mx-3 my-2 border-t"
             style={{ borderColor: "var(--border-subtle)" }}
           />
 
           <div className="px-3 pb-1 text-[11.5px] font-medium text-[var(--text-muted)]">
             Categories
           </div>
-          <div className="flex-1 overflow-y-auto px-2">
+          <div className="overflow-y-auto px-2">
             {categories.map((cat) => (
               <SidebarItem
                 key={cat.id}
@@ -368,6 +487,78 @@ export function MainWindow() {
                 onClick={() => setActiveFilter(cat.id)}
               />
             ))}
+          </div>
+
+          <div
+            className="mx-3 my-2 border-t"
+            style={{ borderColor: "var(--border-subtle)" }}
+          />
+
+          <div className="flex items-center justify-between px-3 pb-1">
+            <span className="text-[11.5px] font-medium text-[var(--text-muted)]">
+              Queues
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowScheduler(true)}
+              className="text-[11px] hover:underline"
+              style={{ color: "var(--accent)" }}
+            >
+              Manage
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto px-2">
+            {queues.map((q) => {
+              const filterKey = `queue:${q.id}`;
+              return (
+                <div
+                  key={q.id}
+                  className="mb-0.5 flex items-center justify-between rounded-md px-2.5 py-1.5 text-[12.5px]"
+                  style={{
+                    backgroundColor:
+                      activeFilter === filterKey ? "var(--bg-selected)" : "transparent",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setActiveFilter(filterKey)}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    style={{
+                      color:
+                        activeFilter === filterKey
+                          ? "var(--text-primary)"
+                          : "var(--text-secondary)",
+                      fontWeight: activeFilter === filterKey ? 600 : 400,
+                    }}
+                  >
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: q.isRunning
+                          ? "var(--emerald)"
+                          : "var(--text-muted)",
+                      }}
+                    />
+                    <span className="truncate">{q.name}</span>
+                  </button>
+                  <div className="ml-1 flex shrink-0 items-center gap-1.5">
+                    <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
+                      {counts.byQueue[q.id] ?? 0}
+                    </span>
+                    <button
+                      type="button"
+                      title={q.isRunning ? "Stop queue" : "Start queue"}
+                      onClick={() =>
+                        void (q.isRunning ? stopQueue(q.id) : startQueue(q.id))
+                      }
+                      className="rounded p-0.5 opacity-70 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                    >
+                      {q.isRunning ? <Square size={11} /> : <Play size={11} />}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </aside>
 
@@ -392,31 +583,44 @@ export function MainWindow() {
                 </p>
                 <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
                   {tasks.length === 0
-                    ? "Add a direct HTTP or HTTPS link to start a multi-segment download."
-                    : "Try clearing the search box or switching categories."}
+                    ? "Add a direct link, .m3u8 HLS stream, or YouTube URL to begin."
+                    : "Try clearing the search box or switching categories/queues."}
                 </p>
               </div>
               {tasks.length === 0 && (
-                <button
-                  type="button"
-                  onClick={() => void openFileInfoWindow()}
-                  className="mt-1 inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[12.5px] font-medium text-white"
-                  style={{ backgroundColor: "var(--accent)" }}
-                >
-                  <Plus size={14} />
-                  Add URL
-                </button>
+                <div className="mt-1 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openFileInfoWindow()}
+                    className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[12.5px] font-medium text-white"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  >
+                    <Plus size={14} />
+                    Add URL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowBatch(true)}
+                    className="inline-flex items-center gap-1.5 rounded-md border px-3.5 py-1.5 text-[12.5px] font-medium hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-strong)" }}
+                  >
+                    <ListPlus size={14} />
+                    Batch download
+                  </button>
+                </div>
               )}
             </div>
           ) : (
             <TaskTable
               tasks={filteredTasks}
               categories={categories}
+              queues={queues}
               selectedTaskIds={selectedTaskIds}
               onSelectChange={setSelectedTaskIds}
               onStart={(id) => void startTask(id)}
               onPause={(id) => void pauseTask(id)}
               onRemove={(id, del) => void removeTask(id, del)}
+              onAssignQueue={(id, qid) => void setTaskQueue(id, qid)}
               onOpenFile={(id) => void openFile(id)}
               onRevealFolder={(id) => void revealInExplorer(id)}
               onOpenProgress={(id) => void openProgressWindow(id)}
@@ -477,10 +681,11 @@ export function MainWindow() {
                   <button
                     type="button"
                     onClick={() => void openProgressWindow(primaryTask.id)}
-                    className="rounded border px-2.5 py-1 text-[12px] hover:bg-[var(--bg-hover)]"
+                    className="inline-flex items-center gap-1 rounded border px-2.5 py-1 text-[12px] hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-strong)" }}
                   >
-                    Open progress window
+                    <Activity size={13} />
+                    Progress window
                   </button>
                 </div>
               </div>
@@ -550,12 +755,26 @@ export function MainWindow() {
         <div className="flex items-center gap-4 tabular-nums">
           <span>Active: {activeRunning.length}</span>
           <span>Total speed: {formatSpeed(aggregateSpeed)}</span>
-          <span>Total items: {tasks.length}</span>
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            className="hover:underline"
+          >
+            {bridgeStatus.connectedClients > 0
+              ? `Extension: Connected (${bridgeStatus.connectedClients})`
+              : bridgeStatus.listeningPort
+                ? `Bridge: :${bridgeStatus.listeningPort}`
+                : "Bridge: Off"}
+          </button>
         </div>
-        <div className="truncate max-w-[45%]" title={settings?.defaultFolder}>
+        <div className="truncate max-w-[40%]" title={settings?.defaultFolder}>
           Save folder: {settings?.defaultFolder ?? "..."}
         </div>
       </footer>
+
+      {showBatch && <BatchModal onClose={() => setShowBatch(false)} />}
+      {showScheduler && <SchedulerModal onClose={() => setShowScheduler(false)} />}
+      {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
     </div>
   );
 }
@@ -581,7 +800,7 @@ function ToolbarButton({
       title={title ?? label}
       disabled={disabled}
       onClick={onClick}
-      className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12.5px] font-medium transition-colors disabled:opacity-40"
+      className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12.5px] font-medium transition-colors disabled:opacity-40 hover:opacity-90"
       style={
         primary
           ? {

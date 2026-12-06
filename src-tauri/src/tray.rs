@@ -10,9 +10,10 @@ use velocity_core::models::TaskStatus;
 pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
     let show_i = MenuItem::with_id(app, "show", "Show VelocityDM", true, None::<&str>)?;
     let add_i = MenuItem::with_id(app, "add_url", "Add URL...", true, None::<&str>)?;
+    let basket_i = MenuItem::with_id(app, "drop_basket", "Toggle Drop Basket", true, None::<&str>)?;
     let pause_i = MenuItem::with_id(app, "pause_all", "Pause All Downloads", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "Exit VelocityDM", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_i, &add_i, &pause_i, &quit_i])?;
+    let menu = Menu::with_items(app, &[&show_i, &add_i, &basket_i, &pause_i, &quit_i])?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -21,6 +22,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
             "show" => windows::show_main(app),
             "add_url" => {
                 let _ = windows::open_file_info(app, None);
+            }
+            "drop_basket" => {
+                let _ = windows::toggle_drop_basket(app);
             }
             "pause_all" => {
                 if let Some(engine) = app.try_state::<Arc<Engine>>() {
@@ -68,11 +72,18 @@ pub fn update_taskbar_progress(app: &AppHandle, engine: &Engine) {
         .collect();
 
     if active.is_empty() {
-        let has_paused = tasks.iter().any(|t| t.status == TaskStatus::Paused);
-        let state = if has_paused {
+        let paused_with_progress: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Paused && t.downloaded_bytes > 0)
+            .collect();
+        let state = if let Some(p) = paused_with_progress.first() {
+            let pct = p
+                .total_size
+                .filter(|&s| s > 0)
+                .map(|s| ((p.downloaded_bytes as f64 / s as f64) * 100.0).round() as u64);
             ProgressBarState {
-                status: Some(ProgressBarStatus::None),
-                progress: None,
+                status: Some(ProgressBarStatus::Paused),
+                progress: pct.map(|v| v.min(100)),
             }
         } else {
             ProgressBarState {

@@ -14,6 +14,8 @@ use tokio_tungstenite::tungstenite::Message;
 use velocity_core::engine::Engine;
 use velocity_core::events::EngineEvent;
 use velocity_core::models::AddTaskOptions;
+use velocity_core::packs::ytdlp_pack::{parse_ytdlp_percent, YtDlpPack};
+use velocity_core::packs::DownloadPack;
 use velocity_core::services::bridge_service::BrowserBridgeService;
 
 #[tokio::test]
@@ -161,4 +163,25 @@ async fn test_hls_pack_downloads_and_assembles_m3u8_stream_byte_exact() {
         hex::encode(Sha256::digest(&disk_bytes)),
         hex::encode(Sha256::digest(&expected))
     );
+}
+
+#[test]
+fn test_ytdlp_pack_url_matching_and_progress_parser() {
+    let pack = YtDlpPack::new(None);
+    assert_eq!(pack.id(), "ytdlp");
+    assert_eq!(pack.priority(), 30);
+
+    assert!(pack.matches("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+    assert!(pack.matches("https://youtu.be/dQw4w9WgXcQ"));
+    assert!(pack.matches("https://www.bilibili.com/video/BV1xx411c7mD"));
+    assert!(pack.matches("https://vimeo.com/123456789"));
+    assert!(!pack.matches("https://cdn.example.com/archive.zip"));
+    assert!(!pack.matches("ftp://youtube.com/watch?v=1"));
+
+    assert_eq!(
+        parse_ytdlp_percent("[download]  42.5% of   15.20MiB at    3.41MiB/s ETA 00:03"),
+        Some(42.5)
+    );
+    assert_eq!(parse_ytdlp_percent("[download] 100% of 10.00MiB in 00:02"), Some(100.0));
+    assert_eq!(parse_ytdlp_percent("[info] Extracting URL: https://youtu.be/abc"), None);
 }

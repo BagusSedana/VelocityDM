@@ -1,14 +1,23 @@
 use crate::windows;
+use serde::Serialize;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use velocity_core::engine::Engine;
 use velocity_core::models::{
-    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, RemoteFile, Task,
+    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, DownloadQueue, RemoteFile, Task,
 };
 
 pub type EngineState = Arc<Engine>;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeStatusDto {
+    pub listening_port: Option<u16>,
+    pub connected_clients: usize,
+}
 
 #[tauri::command]
 pub async fn probe_url(
@@ -31,6 +40,47 @@ pub async fn add_task(
 }
 
 #[tauri::command]
+pub async fn add_batch_tasks(
+    engine: State<'_, EngineState>,
+    urls: Vec<String>,
+    output_folder: Option<String>,
+    category_id: Option<String>,
+    queue_id: Option<String>,
+    connections: Option<u8>,
+    start_immediately: bool,
+) -> Result<Vec<Task>, String> {
+    let mut created = Vec::new();
+    for url in urls {
+        let clean = url.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let opts = AddTaskOptions {
+            url: clean.to_string(),
+            referer_url: None,
+            filename: None,
+            output_folder: output_folder
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
+            category_id: category_id.clone(),
+            queue_id: queue_id.clone(),
+            connections,
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: "Batch download".to_string(),
+            conflict_policy: None,
+            start_immediately,
+            probed: None,
+        };
+        if let Ok(t) = engine.add_task(opts).await {
+            created.push(t);
+        }
+    }
+    Ok(created)
+}
+
+#[tauri::command]
 pub fn list_tasks(engine: State<'_, EngineState>) -> Result<Vec<Task>, String> {
     engine.list_tasks().map_err(|e| e.to_string())
 }
@@ -43,6 +93,82 @@ pub fn get_task(engine: State<'_, EngineState>, id: String) -> Result<Option<Tas
 #[tauri::command]
 pub fn list_categories(engine: State<'_, EngineState>) -> Result<Vec<Category>, String> {
     engine.list_categories().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn upsert_category(
+    engine: State<'_, EngineState>,
+    category: Category,
+) -> Result<(), String> {
+    engine
+        .upsert_category(category)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_queues(engine: State<'_, EngineState>) -> Result<Vec<DownloadQueue>, String> {
+    engine.list_queues().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn upsert_queue(engine: State<'_, EngineState>, queue: DownloadQueue) -> Result<(), String> {
+    engine.upsert_queue(queue).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_queue(engine: State<'_, EngineState>, id: String) -> Result<(), String> {
+    engine.delete_queue(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn start_queue(engine: State<'_, EngineState>, id: String) -> Result<(), String> {
+    engine.start_queue(&id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn stop_queue(engine: State<'_, EngineState>, id: String) -> Result<(), String> {
+    engine.stop_queue(&id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_task_queue(
+    engine: State<'_, EngineState>,
+    id: String,
+    queue_id: Option<String>,
+) -> Result<Task, String> {
+    engine
+        .set_task_queue(&id, queue_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_task_speed_limit(
+    engine: State<'_, EngineState>,
+    id: String,
+    limit_bps: u64,
+) -> Result<Task, String> {
+    engine
+        .set_task_speed_limit(&id, limit_bps)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_global_speed_limit(
+    engine: State<'_, EngineState>,
+    limit_bps: u64,
+) -> Result<(), String> {
+    engine
+        .set_global_speed_limit(limit_bps)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_bridge_status(engine: State<'_, EngineState>) -> BridgeStatusDto {
+    let (listening_port, connected_clients) = engine.get_bridge_status();
+    BridgeStatusDto {
+        listening_port,
+        connected_clients,
+    }
 }
 
 #[tauri::command]
@@ -182,4 +308,9 @@ pub fn open_file_info_window(app: AppHandle, initial_url: Option<String>) -> Res
 #[tauri::command]
 pub fn open_progress_window(app: AppHandle, task_id: String) -> Result<(), String> {
     windows::open_progress(&app, &task_id)
+}
+
+#[tauri::command]
+pub fn toggle_drop_basket_window(app: AppHandle) -> Result<bool, String> {
+    windows::toggle_drop_basket(&app)
 }
