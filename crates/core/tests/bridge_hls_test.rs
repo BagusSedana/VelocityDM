@@ -125,6 +125,7 @@ async fn test_hls_pack_downloads_and_assembles_m3u8_stream_byte_exact() {
             output_folder: Some(out_dir.path().to_path_buf()),
             category_id: None,
             queue_id: None,
+            media_format: None,
             connections: Some(4),
             speed_limit_bps: None,
             headers: BTreeMap::new(),
@@ -224,6 +225,34 @@ exit /b 0
         std::fs::write(bin_dir.join("yt-dlp.cmd"), script).unwrap();
     }
 
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = r#"#!/bin/sh
+MODE="download"
+OUT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dump-single-json) MODE="probe" ;;
+    -o) shift; OUT="$1" ;;
+  esac
+  shift
+done
+if [ "$MODE" = "probe" ]; then
+  echo '{"title":"DemoClip","ext":"mp4","filesize":4096}'
+  exit 0
+fi
+FINAL="${OUT%.mp4}.mkv"
+echo "VDM_PROG|2048|4096|4096|1024|2|50.0%"
+dd if=/dev/zero of="$FINAL" bs=4096 count=1 2>/dev/null
+echo "VDM_FINAL:$FINAL"
+exit 0
+"#;
+        let bin_path = bin_dir.join("yt-dlp");
+        std::fs::write(&bin_path, script).unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
     let mut rx = engine.subscribe();
 
@@ -235,6 +264,7 @@ exit /b 0
             output_folder: Some(out_dir.path().to_path_buf()),
             category_id: None,
             queue_id: None,
+            media_format: None,
             connections: Some(1),
             speed_limit_bps: None,
             headers: BTreeMap::new(),
@@ -292,6 +322,7 @@ async fn test_hls_pack_rejects_encrypted_playlist_and_cleans_up_on_cancel() {
             output_folder: Some(out_dir.path().to_path_buf()),
             category_id: None,
             queue_id: None,
+            media_format: None,
             connections: Some(2),
             speed_limit_bps: None,
             headers: BTreeMap::new(),
@@ -333,6 +364,7 @@ async fn test_hls_pack_rejects_encrypted_playlist_and_cleans_up_on_cancel() {
             output_folder: Some(out_dir.path().to_path_buf()),
             category_id: None,
             queue_id: None,
+            media_format: None,
             connections: Some(2),
             speed_limit_bps: None,
             headers: BTreeMap::new(),

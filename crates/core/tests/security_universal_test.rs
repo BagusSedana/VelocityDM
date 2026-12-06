@@ -1,0 +1,175 @@
+mod common;
+
+use common::MockServer;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::time::timeout;
+use velocity_core::engine::Engine;
+use velocity_core::events::EngineEvent;
+use velocity_core::models::{AddTaskOptions, AppSettings, MediaFormat, SecurityStatus};
+use velocity_core::packs::gdrive_pack::{extract_gdrive_file_id, parse_gdrive_confirm_url};
+use velocity_core::packs::ytdlp_pack::YtDlpPack;
+use velocity_core::packs::DownloadPack;
+use velocity_core::security::{
+    detect_magic_bytes, has_suspicious_filename, is_extension_spoofed, needs_deep_av_scan,
+    scan_downloaded_file, MagicKind,
+};
+
+#[test]
+fn test_security_shield_detects_magic_byte_spoofing_and_filename_tricks() {
+    // Disguised Windows PE executable claiming to be .mp4
+    let fake_mp4 = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00";
+    let magic = detect_magic_bytes(fake_mp4);
+    assert_eq!(magic, MagicKind::WindowsPe);
+    assert!(is_extension_spoofed("holiday_video.mp4", &magic));
+    assert!(needs_deep_av_scan("holiday_video.mp4", &magic, true, false));
+
+    // Disguised macOS Mach-O executable claiming to be .mp3
+    let fake_mp3 = b"\xCF\xFA\xED\xFE\x07\x00\x00\x01";
+    let mach_magic = detect_magic_bytes(fake_mp3);
+    assert_eq!(mach_magic, MagicKind::MacOsMachO);
+    assert!(is_extension_spoofed("chill_lofi.mp3", &mach_magic));
+
+    // Genuine MP4 video skips heavy OS AV scan (fast path!)
+    let real_mp4 = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00";
+    let mp4_magic = detect_magic_bytes(real_mp4);
+    assert_eq!(mp4_magic, MagicKind::Mp4Media);
+    assert!(!is_extension_spoofed("clip.mp4", &mp4_magic));
+    assert!(!needs_deep_av_scan("clip.mp4", &mp4_magic, false, false));
+
+    // Genuine MP3 audio skips heavy OS AV scan (fast path!)
+    let real_mp3 = b"ID3\x03\x00\x00\x00\x00\x00\x21";
+    let mp3_magic = detect_magic_bytes(real_mp3);
+    assert_eq!(mp3_magic, MagicKind::Mp3Audio);
+    assert!(!is_extension_spoofed("track.mp3", &mp3_magic));
+    assert!(!needs_deep_av_scan("track.mp3", &mp3_magic, false, false));
+
+    // Double-extension & Unicode RTLO filename tricks
+    assert!(has_suspicious_filename("movie.mp4.exe"));
+    assert!(has_suspicious_filename("invoice.pdf.scr"));
+    assert!(has_suspicious_filename("song\u{202E}3pm.exe"));
+    assert!(!has_suspicious_filename("archive.tar.gz"));
+    assert!(!has_suspicious_filename("lecture.01.mp4"));
+}
+
+#[tokio::test]
+async fn test_security_scan_flags_spoofed_mp4_immediately_and_fast_passes_real_mp3() {
+    let dir = tempdir().unwrap();
+
+    // Disable external network lookup for deterministic unit timing
+    let mut settings = AppSettings::default();
+    settings.security_scan_enabled = true;
+    settings.security_hash_lookup_enabled = false;
+    settings.security_deep_av_for_executables = false;
+
+    let fake_path = dir.path().join("vacation.mp4");
+    std::fs::write(&fake_path, b"MZ\x90\x00\x03\x00\x00\x00This program cannot be run").unwrap();
+    let bad_report = scan_downloaded_file(&fake_path, "vacation.mp4", "https://evil.example/v.mp4", &settings).await;
+    assert_eq!(bad_report.status, SecurityStatus::Malicious);
+    assert!(bad_report.spoofing_detected);
+    assert!(bad_report.sha256.is_some());
+
+    let good_path = dir.path().join("podcast.mp3");
+    std::fs::write(&good_path, b"ID3\x03\x00\x00\x00\x00\x00\x10sample-mp3-audio-frames").unwrap();
+    let ok_report = scan_downloaded_file(&good_path, "podcast.mp3", "https://cdn.example/p.mp3", &settings).await;
+    assert_eq!(ok_report.status, SecurityStatus::Clean);
+    assert!(!ok_report.spoofing_detected);
+    assert!(!ok_report.av_scanned, "clean MP3 fast-path must skip heavy OS AV scan");
+    assert_eq!(ok_report.magic_type.as_deref(), Some("MP3 Audio"));
+}
+
+#[test]
+fn test_google_drive_and_universal_media_pack_matching() {
+    assert_eq!(
+        extract_gdrive_file_id("https://drive.google.com/file/d/1AbC_dEf-12345/view?usp=sharing"),
+        Some("1AbC_dEf-12345".to_string())
+    );
+    assert_eq!(
+        extract_gdrive_file_id("https://drive.google.com/open?id=XYZ_987"),
+        Some("XYZ_987".to_string())
+    );
+    assert_eq!(
+        extract_gdrive_file_id("https://drive.usercontent.google.com/download?id=ZZZ123&export=download"),
+        Some("ZZZ123".to_string())
+    );
+    assert_eq!(extract_gdrive_file_id("https://example.com/file/d/123"), None);
+
+    let html = r#"<form id="download-form" action="https://drive.usercontent.google.com/download"><input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="abc-999"></form>"#;
+    assert_eq!(
+        parse_gdrive_confirm_url("FILE1", html).as_deref(),
+        Some("https://drive.usercontent.google.com/download?id=FILE1&export=download&confirm=t&uuid=abc-999")
+    );
+
+    let ytdlp = YtDlpPack::new(None);
+    assert!(ytdlp.matches("https://music.youtube.com/watch?v=abc123"));
+    assert!(ytdlp.matches("https://soundcloud.com/artist/track"));
+    assert!(ytdlp.matches("https://x.com/user/status/123456"));
+    assert!(ytdlp.matches("https://www.tiktok.com/@user/video/123"));
+}
+
+#[tokio::test]
+async fn test_engine_rejects_spotify_drm_honestly_and_auto_scans_completed_download() {
+    let server = MockServer::start().await;
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+    let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
+
+    // Turn off remote hash lookup during local integration test so it completes in milliseconds offline
+    let mut settings = engine.get_settings().unwrap();
+    settings.security_hash_lookup_enabled = false;
+    settings.security_deep_av_for_executables = false;
+    engine.save_settings(settings).await.unwrap();
+
+    // Spotify DRM links must return a clear, honest error
+    let spotify_err = engine
+        .probe_url("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert!(
+        spotify_err.to_string().to_ascii_lowercase().contains("drm"),
+        "expected honest DRM explanation for Spotify, got: {spotify_err}"
+    );
+
+    // Real completed download automatically runs Security Shield & populates security_report + sha256!
+    let mut rx = engine.subscribe();
+    let task = engine
+        .add_task(AddTaskOptions {
+            url: server.url("/file/65536"),
+            referer_url: None,
+            filename: Some("safe_clip.mp4".to_string()),
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: None,
+            media_format: Some(MediaFormat::Auto),
+            connections: Some(2),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: true,
+            probed: None,
+        })
+        .await
+        .unwrap();
+
+    let scanned = timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::TaskUpdated { task: t }) if t.id == task.id => {
+                    if let Some(ref rep) = t.security_report {
+                        if rep.status == SecurityStatus::Clean {
+                            return t;
+                        }
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("event bus closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("completed task must automatically receive Clean security_report");
+
+    assert!(scanned.security_report.unwrap().sha256.is_some());
+}

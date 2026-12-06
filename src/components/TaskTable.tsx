@@ -25,6 +25,7 @@ import {
   ArrowUpDown,
 } from "lucide-react";
 import type { CategoryDto, DownloadQueueDto, TaskDto, TaskStatus } from "@protocol/index";
+import { SecurityBadge } from "@/components/SecurityBadge";
 import {
   formatBytes,
   formatEta,
@@ -47,13 +48,14 @@ interface TaskTableProps {
   onRevealFolder: (id: string) => void;
   onOpenProgress: (id: string) => void;
   onVerifySha256: (id: string) => void;
+  onRescanSecurity: (id: string) => void;
   onCopyUrl: (url: string) => void;
 }
 
 const columnHelper = createColumnHelper<TaskDto>();
 
 function categoryIcon(categoryId: string) {
-  const props = { size: 15, className: "shrink-0 opacity-80" };
+  const props = { size: 15, className: "shrink-0 opacity-75" };
   switch (categoryId) {
     case "compressed":
       return <FileArchive {...props} />;
@@ -67,6 +69,19 @@ function categoryIcon(categoryId: string) {
       return <FileVideo {...props} />;
     default:
       return <File {...props} />;
+  }
+}
+
+function packTag(packId: string): string | null {
+  switch (packId) {
+    case "gdrive":
+      return "Drive";
+    case "ytdlp":
+      return "Media";
+    case "hls":
+      return "HLS";
+    default:
+      return null;
   }
 }
 
@@ -101,6 +116,7 @@ export function TaskTable({
   onRevealFolder,
   onOpenProgress,
   onVerifySha256,
+  onRescanSecurity,
   onCopyUrl,
 }: TaskTableProps) {
   const [sorting, setSorting] = useState<SortingState>([
@@ -134,12 +150,24 @@ export function TaskTable({
         header: "File name",
         cell: (info) => {
           const task = info.row.original;
+          const tag = packTag(task.packId);
           return (
             <div className="flex items-center gap-2 overflow-hidden">
               {categoryIcon(task.categoryId)}
               <span className="truncate font-medium" title={task.filename}>
                 {task.filename}
               </span>
+              {tag && (
+                <span
+                  className="shrink-0 rounded px-1.5 py-0.2 text-[10.5px] font-medium"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {tag}
+                </span>
+              )}
             </div>
           );
         },
@@ -153,7 +181,7 @@ export function TaskTable({
         ),
       }),
       columnHelper.accessor("status", {
-        header: "Status",
+        header: "Progress",
         cell: (info) => {
           const t = info.row.original;
           const meta = statusMeta(t.status);
@@ -166,11 +194,11 @@ export function TaskTable({
           return (
             <div className="flex items-center gap-2">
               <div
-                className="relative h-2 w-16 shrink-0 overflow-hidden rounded-full"
+                className="relative h-1.5 w-16 shrink-0 overflow-hidden rounded-full"
                 style={{ backgroundColor: "var(--track-bg)" }}
               >
                 <div
-                  className="h-full transition-[width] duration-150"
+                  className="h-full rounded-full transition-[width] duration-150"
                   style={{
                     width: `${pct}%`,
                     backgroundColor: meta.color,
@@ -191,8 +219,18 @@ export function TaskTable({
           );
         },
       }),
+      columnHelper.accessor("speedBps", {
+        header: "Speed",
+        cell: (info) => (
+          <span className="tabular-nums font-medium">
+            {info.row.original.status === "running"
+              ? formatSpeed(info.getValue())
+              : "--"}
+          </span>
+        ),
+      }),
       columnHelper.accessor("etaSeconds", {
-        header: "Time left",
+        header: "Left",
         cell: (info) => (
           <span className="tabular-nums text-[var(--text-secondary)]">
             {info.row.original.status === "running"
@@ -201,15 +239,10 @@ export function TaskTable({
           </span>
         ),
       }),
-      columnHelper.accessor("speedBps", {
-        header: "Transfer rate",
-        cell: (info) => (
-          <span className="tabular-nums font-medium">
-            {info.row.original.status === "running"
-              ? formatSpeed(info.getValue())
-              : "--"}
-          </span>
-        ),
+      columnHelper.display({
+        id: "security",
+        header: "Shield",
+        cell: (info) => <SecurityBadge report={info.row.original.securityReport} />,
       }),
       columnHelper.accessor("categoryId", {
         header: "Category",
@@ -257,9 +290,9 @@ export function TaskTable({
     <div className="relative flex-1 overflow-auto">
       <table className="w-full border-collapse text-left">
         <thead
-          className="sticky top-0 z-10 border-b text-[12px] font-medium"
+          className="sticky top-0 z-10 border-b text-[11.5px] font-medium"
           style={{
-            backgroundColor: "var(--bg-subtle)",
+            backgroundColor: "var(--bg-canvas)",
             borderColor: "var(--border-subtle)",
             color: "var(--text-secondary)",
           }}
@@ -270,14 +303,16 @@ export function TaskTable({
                 <th
                   key={header.id}
                   onClick={header.column.getToggleSortingHandler()}
-                  className="cursor-pointer whitespace-nowrap px-3 py-2 hover:text-[var(--text-primary)]"
+                  className="cursor-pointer whitespace-nowrap px-3.5 py-2 hover:text-[var(--text-primary)]"
                 >
                   <span className="inline-flex items-center gap-1">
                     {flexRender(
                       header.column.columnDef.header,
                       header.getContext(),
                     )}
-                    <ArrowUpDown size={11} className="opacity-45" />
+                    {header.column.getCanSort() && (
+                      <ArrowUpDown size={10} className="opacity-40" />
+                    )}
                   </span>
                 </th>
               ))}
@@ -304,25 +339,23 @@ export function TaskTable({
                   if (!selectedTaskIds.includes(task.id)) {
                     onSelectChange([task.id]);
                   }
-                  const estimatedHeight = 290 + queues.length * 30;
+                  const estimatedHeight = 320 + queues.length * 30;
                   setContextMenu({
-                    x: Math.min(e.clientX, Math.max(8, window.innerWidth - 216)),
+                    x: Math.min(e.clientX, Math.max(8, window.innerWidth - 220)),
                     y: Math.min(e.clientY, Math.max(8, window.innerHeight - estimatedHeight)),
                     task,
                   });
                 }}
-                className="cursor-default border-b transition-colors"
+                className="cursor-default border-b transition-colors hover:bg-[var(--bg-hover)]"
                 style={{
                   borderColor: "var(--border-subtle)",
-                  backgroundColor: isSelected
-                    ? "var(--bg-selected)"
-                    : "transparent",
+                  backgroundColor: isSelected ? "var(--bg-selected)" : undefined,
                 }}
               >
                 {row.getVisibleCells().map((cell) => (
                   <td
                     key={cell.id}
-                    className="max-w-[300px] whitespace-nowrap px-3 py-2"
+                    className="max-w-[290px] whitespace-nowrap px-3.5 py-2.5"
                   >
                     {flexRender(cell.column.columnDef.cell, cell.getContext())}
                   </td>
@@ -335,7 +368,7 @@ export function TaskTable({
 
       {contextMenu && (
         <div
-          className="fixed z-50 w-52 rounded-md border py-1 shadow-xl"
+          className="fixed z-50 w-54 rounded-lg border py-1.5 shadow-2xl"
           style={{
             left: contextMenu.x,
             top: contextMenu.y,
@@ -397,6 +430,11 @@ export function TaskTable({
                 icon={<ExternalLink size={14} />}
                 label="Open file"
                 onClick={() => onOpenFile(contextMenu.task.id)}
+              />
+              <ContextItem
+                icon={<ShieldCheck size={14} />}
+                label="Rescan security"
+                onClick={() => onRescanSecurity(contextMenu.task.id)}
               />
               <ContextItem
                 icon={<ShieldCheck size={14} />}

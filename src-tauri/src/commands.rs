@@ -8,7 +8,8 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Semaphore;
 use velocity_core::engine::Engine;
 use velocity_core::models::{
-    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, DownloadQueue, RemoteFile, Task,
+    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, DownloadQueue, RemoteFile,
+    SecurityReport, Task, ToolchainStatus,
 };
 
 pub type EngineState = Arc<Engine>;
@@ -92,6 +93,7 @@ pub async fn add_batch_tasks(
                 output_folder: folder,
                 category_id,
                 queue_id,
+                media_format: None,
                 connections,
                 speed_limit_bps: None,
                 headers: BTreeMap::new(),
@@ -284,6 +286,27 @@ pub async fn verify_checksum(
         .verify_checksum(&id, algorithm)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn rescan_task_security(
+    engine: State<'_, EngineState>,
+    id: String,
+) -> Result<SecurityReport, String> {
+    engine
+        .rescan_task_security(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_toolchain_status(engine: State<'_, EngineState>) -> ToolchainStatus {
+    engine.get_toolchain_status()
+}
+
+#[tauri::command]
+pub async fn install_ytdlp(engine: State<'_, EngineState>) -> Result<ToolchainStatus, String> {
+    engine.install_ytdlp().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]

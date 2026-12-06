@@ -10,9 +10,9 @@ fn window_bg_color(app: &AppHandle) -> Color {
         .map(|s| s.theme == "light")
         .unwrap_or(false);
     if is_light {
-        Color(245, 247, 250, 255) // #f5f7fa
+        Color(247, 248, 250, 255) // #f7f8fa
     } else {
-        Color(15, 20, 26, 255) // #0f141a
+        Color(11, 15, 20, 255) // #0b0f14
     }
 }
 
@@ -44,9 +44,10 @@ pub fn open_file_info(app: &AppHandle, initial_url: Option<&str>) -> Result<(), 
 
     WebviewWindowBuilder::new(app, "file-info", WebviewUrl::App(path.into()))
         .title("Download File Info — VelocityDM")
-        .inner_size(580.0, 480.0)
+        .inner_size(600.0, 540.0)
+        .min_inner_size(540.0, 500.0)
         .background_color(window_bg_color(app))
-        .resizable(false)
+        .resizable(true)
         .center()
         .build()
         .map_err(|e| e.to_string())?;

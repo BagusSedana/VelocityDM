@@ -2,10 +2,12 @@ use crate::error::CoreError;
 use crate::events::EngineEvent;
 use crate::file_writer::{meta_path_for, resolve_and_reserve_path, sanitize_filename, ResumeMeta};
 use crate::models::{
-    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, RemoteFile, Task, TaskId, TaskStatus,
+    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, MediaFormat, RemoteFile,
+    SecurityReport, SecurityStatus, Task, TaskId, TaskStatus,
 };
 use crate::packs::{DownloadRequest, ProgressReport};
 use crate::platform::rewrite_mirror_url;
+use crate::security::scan_downloaded_file;
 use crate::services::category_service::CategoryService;
 use crate::services::pack_registry::PackRegistry;
 use crate::speed_limiter::{CompositeLimiter, TokenBucketLimiter};
@@ -81,6 +83,7 @@ impl TaskService {
         url: &str,
         headers: &BTreeMap<String, String>,
     ) -> Result<RemoteFile, CoreError> {
+        reject_drm_protected_host(url)?;
         let settings = self.store.get_settings().unwrap_or_default();
         let effective_url = rewrite_mirror_url(url, &settings.github_mirror_prefix);
         let pack = self
@@ -91,6 +94,7 @@ impl TaskService {
     }
 
     pub async fn add_task(self: &Arc<Self>, opts: AddTaskOptions) -> Result<Task, CoreError> {
+        reject_drm_protected_host(&opts.url)?;
         let settings = self.store.get_settings()?;
         let effective_url = rewrite_mirror_url(&opts.url, &settings.github_mirror_prefix);
         let pack = self
@@ -105,13 +109,15 @@ impl TaskService {
             None => pack.probe(&effective_url, &opts.headers).await.ok(),
         };
 
+        let media_format = opts.media_format.unwrap_or(MediaFormat::Auto);
         let raw_name = opts
             .filename
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| probed.as_ref().map(|p| p.filename.clone()))
             .unwrap_or_else(|| crate::transport::extract_filename(None, &opts.url));
-        let safe_name = sanitize_filename(&raw_name);
+        let formatted_name = adjust_filename_for_media_format(&raw_name, media_format);
+        let safe_name = sanitize_filename(&formatted_name);
 
         let category: Category = match opts.category_id.as_deref() {
             Some(cid) if !cid.is_empty() => self
@@ -158,6 +164,7 @@ impl TaskService {
             category_id: category.id,
             queue_id: opts.queue_id,
             pack_id: pack.id().to_string(),
+            media_format,
             status: initial_status,
             total_size: probed.as_ref().and_then(|p| p.file_size),
             downloaded_bytes: 0,
@@ -171,6 +178,7 @@ impl TaskService {
             last_modified: probed.as_ref().and_then(|p| p.last_modified.clone()),
             error_message: None,
             checksums: BTreeMap::new(),
+            security_report: None,
             description: opts.description,
             created_at: now,
             updated_at: now,
@@ -418,6 +426,7 @@ impl TaskService {
             target_path: task.target_path(),
             headers: task.headers.clone(),
             connections: task.connections,
+            media_format: task.media_format,
             speed_limiter: composite_limiter,
             cancel_rx,
             on_progress,
@@ -455,7 +464,8 @@ impl TaskService {
                         }
                     };
                     if let Some(t) = completed_task {
-                        let _ = svc.events.send(EngineEvent::TaskCompleted { task: t });
+                        let _ = svc.events.send(EngineEvent::TaskCompleted { task: t.clone() });
+                        svc.spawn_security_scan(t.id);
                     }
                 }
                 Err(CoreError::Cancelled) => {
@@ -809,12 +819,109 @@ impl TaskService {
         Ok(())
     }
 
+    pub fn spawn_security_scan(self: &Arc<Self>, task_id: String) {
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = svc.rescan_task_security(&task_id).await;
+        });
+    }
+
+    pub async fn rescan_task_security(&self, id: &str) -> Result<SecurityReport, CoreError> {
+        let (target_path, filename, url) = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let t = tasks
+                .get_mut(id)
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            if t.status != TaskStatus::Completed {
+                return Err(CoreError::Other(
+                    "Security scan is only available for completed downloads".to_string(),
+                ));
+            }
+            let scanning = SecurityReport {
+                status: SecurityStatus::Scanning,
+                sha256: t.checksums.get(&ChecksumAlgorithm::Sha256).cloned(),
+                magic_type: None,
+                spoofing_detected: false,
+                suspicious_filename: false,
+                reputation_checked: false,
+                reputation_source: None,
+                reputation_hits: 0,
+                av_scanned: false,
+                av_engine: None,
+                summary: "Scanning file integrity & threats...".to_string(),
+                scan_duration_ms: 0,
+            };
+            t.security_report = Some(scanning);
+            let snapshot = t.clone();
+            drop(tasks);
+            let _ = self.events.send(EngineEvent::TaskUpdated { task: snapshot.clone() });
+            (snapshot.target_path(), snapshot.filename, snapshot.url)
+        };
+
+        let settings = self.store.get_settings().unwrap_or_default();
+        let report = scan_downloaded_file(&target_path, &filename, &url, &settings).await;
+
+        let updated = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            if let Some(t) = tasks.get_mut(id) {
+                if let Some(sha) = &report.sha256 {
+                    t.checksums.insert(ChecksumAlgorithm::Sha256, sha.clone());
+                }
+                t.security_report = Some(report.clone());
+                t.updated_at = Utc::now().timestamp();
+                let _ = self.store.update_task(t);
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(task) = updated {
+            let _ = self.events.send(EngineEvent::TaskUpdated { task });
+        }
+        Ok(report)
+    }
+
     pub fn set_global_speed_limit(&self, limit_bps: u64) -> Result<(), CoreError> {
         self.global_limiter.set_limit(limit_bps);
         let mut settings = self.store.get_settings()?;
         settings.speed_limit_bps = limit_bps;
         self.store.save_settings(&settings)
     }
+}
+
+fn reject_drm_protected_host(raw_url: &str) -> Result<(), CoreError> {
+    if let Ok(parsed) = url::Url::parse(raw_url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let lower = host.to_ascii_lowercase();
+            if lower == "spotify.com" || lower.ends_with(".spotify.com") {
+                return Err(CoreError::InvalidUrl(
+                    "Spotify streams are DRM-protected and cannot be downloaded directly. Use a YouTube, SoundCloud, Google Drive, or direct audio/video URL instead."
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn adjust_filename_for_media_format(raw_name: &str, fmt: MediaFormat) -> String {
+    let wanted_ext = match fmt {
+        MediaFormat::AudioMp3 => Some("mp3"),
+        MediaFormat::AudioM4a => Some("m4a"),
+        MediaFormat::VideoBest | MediaFormat::Video1080p | MediaFormat::Video720p => Some("mp4"),
+        MediaFormat::Auto => None,
+    };
+    let Some(ext) = wanted_ext else {
+        return raw_name.to_string();
+    };
+    let p = std::path::Path::new(raw_name);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("media");
+    format!("{stem}.{ext}")
 }
 
 fn compute_file_hash(path: &std::path::Path, algo: ChecksumAlgorithm) -> Result<String, CoreError> {

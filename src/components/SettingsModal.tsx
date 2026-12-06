@@ -1,16 +1,32 @@
 import { useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { X, FolderOpen, Copy, Check, Settings, Puzzle, Zap } from "lucide-react";
+import {
+  X,
+  FolderOpen,
+  Copy,
+  Check,
+  Settings,
+  Puzzle,
+  Zap,
+  ShieldCheck,
+  Download,
+  Loader2,
+} from "lucide-react";
 import type { AppSettingsDto, ConflictPolicy } from "@protocol/index";
 import { useEngineStore } from "@/stores/useEngineStore";
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
-  const { settings, bridgeStatus, saveSettings } = useEngineStore();
-  const [tab, setTab] = useState<"general" | "extension" | "packs">("general");
+  const { settings, bridgeStatus, toolchain, saveSettings, installYtDlp } =
+    useEngineStore();
+  const [tab, setTab] = useState<"general" | "security" | "extension" | "packs">(
+    "general",
+  );
   const [draft, setDraft] = useState<AppSettingsDto | null>(
     settings ? { ...settings } : null,
   );
   const [copiedCode, setCopiedCode] = useState(false);
+  const [installingYtdlp, setInstallingYtdlp] = useState(false);
+  const [installMsg, setInstallMsg] = useState<string | null>(null);
 
   if (!draft) return null;
 
@@ -31,6 +47,23 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     setTimeout(() => setCopiedCode(false), 1600);
   };
 
+  const handleInstallYtdlp = async () => {
+    setInstallingYtdlp(true);
+    setInstallMsg(null);
+    try {
+      const st = await installYtDlp();
+      setInstallMsg(
+        st.ytdlpPath
+          ? `Installed cleanly at ${st.ytdlpPath}`
+          : "Download completed.",
+      );
+    } catch (err) {
+      setInstallMsg(`Install failed: ${String(err)}`);
+    } finally {
+      setInstallingYtdlp(false);
+    }
+  };
+
   const handleSave = async () => {
     await saveSettings(draft);
     onClose();
@@ -41,7 +74,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
       <div
-        className="flex h-[510px] w-full max-w-2xl flex-col rounded-lg border shadow-2xl"
+        className="flex h-[540px] w-full max-w-2xl flex-col rounded-xl border shadow-2xl"
         style={{
           backgroundColor: "var(--bg-canvas)",
           borderColor: "var(--border-strong)",
@@ -77,8 +110,14 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           <ModalTab
             active={tab === "general"}
             icon={<Settings size={13} />}
-            label="Downloads & general"
+            label="General"
             onClick={() => setTab("general")}
+          />
+          <ModalTab
+            active={tab === "security"}
+            icon={<ShieldCheck size={13} />}
+            label="Security shield"
+            onClick={() => setTab("security")}
           />
           <ModalTab
             active={tab === "extension"}
@@ -89,7 +128,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           <ModalTab
             active={tab === "packs"}
             icon={<Zap size={13} />}
-            label="Mirrors & packs"
+            label="Media & mirrors"
             onClick={() => setTab("packs")}
           />
         </div>
@@ -191,7 +230,8 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     onChange={(e) =>
                       setDraft({
                         ...draft,
-                        speedLimitBps: Math.max(0, Number(e.target.value) || 0) * 1024,
+                        speedLimitBps:
+                          Math.max(0, Number(e.target.value) || 0) * 1024,
                       })
                     }
                     placeholder="0 = Unlimited"
@@ -224,7 +264,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     }}
                   >
                     <option value="autoRename">Keep both (auto-number)</option>
-                    <option value="overwriteToTrash">Overwrite (move old to Recycle Bin)</option>
+                    <option value="overwriteToTrash">
+                      Overwrite (move old to Trash)
+                    </option>
                     <option value="ask">Reject / ask</option>
                   </select>
                 </div>
@@ -242,7 +284,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     }}
                   >
                     <option value="dark">Dark workstation</option>
-                    <option value="light">Light Windows 11</option>
+                    <option value="light">Light minimal</option>
                   </select>
                 </div>
               </div>
@@ -253,7 +295,10 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     type="checkbox"
                     checked={draft.minimizeToTrayOnClose}
                     onChange={(e) =>
-                      setDraft({ ...draft, minimizeToTrayOnClose: e.target.checked })
+                      setDraft({
+                        ...draft,
+                        minimizeToTrayOnClose: e.target.checked,
+                      })
                     }
                   />
                   Minimize to system tray when closing main window
@@ -263,19 +308,99 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     type="checkbox"
                     checked={draft.clipboardMonitorEnabled}
                     onChange={(e) =>
-                      setDraft({ ...draft, clipboardMonitorEnabled: e.target.checked })
+                      setDraft({
+                        ...draft,
+                        clipboardMonitorEnabled: e.target.checked,
+                      })
                     }
                   />
-                  Watch clipboard for direct download links while app is open
+                  Watch clipboard for direct download links when app is focused
                 </label>
               </div>
             </>
           )}
 
+          {tab === "security" && (
+            <div className="space-y-4">
+              <div
+                className="rounded-lg border p-3.5 space-y-2.5"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-subtle)",
+                }}
+              >
+                <div className="font-semibold">Fast 3-Layer Download Shield</div>
+                <p className="text-[12px] text-[var(--text-secondary)]">
+                  Designed for zero slowdown on video &amp; MP3 downloads: checks file magic-bytes for disguised executables in &lt;2 ms, queries threat hash databases without ever uploading your files, and only runs deep OS antivirus on executables/archives.
+                </p>
+
+                <label className="flex items-center gap-2 pt-1">
+                  <input
+                    type="checkbox"
+                    checked={draft.securityScanEnabled}
+                    onChange={(e) =>
+                      setDraft({ ...draft, securityScanEnabled: e.target.checked })
+                    }
+                  />
+                  Enable automatic Fast Security Shield on every completed download
+                </label>
+
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    disabled={!draft.securityScanEnabled}
+                    checked={draft.securityHashLookupEnabled}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        securityHashLookupEnabled: e.target.checked,
+                      })
+                    }
+                  />
+                  Check SHA-256 hash against MalwareBazaar (zero file upload, ~150 ms)
+                </label>
+
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    disabled={!draft.securityScanEnabled}
+                    checked={draft.securityDeepAvForExecutables}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        securityDeepAvForExecutables: e.target.checked,
+                      })
+                    }
+                  />
+                  Run Windows Defender / macOS Quarantine scan on executables, archives &amp; spoofed files
+                </label>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[var(--text-secondary)]">
+                  VirusTotal v3 API key (optional — hash lookup only, never uploads files)
+                </label>
+                <input
+                  type="password"
+                  value={draft.virustotalApiKey}
+                  onChange={(e) =>
+                    setDraft({ ...draft, virustotalApiKey: e.target.value })
+                  }
+                  placeholder="Leave blank to use free MalwareBazaar + local heuristics"
+                  className="w-full rounded-md border px-2.5 py-1.5 font-mono text-[12px]"
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    borderColor: "var(--border-strong)",
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
           {tab === "extension" && (
             <div className="space-y-4">
               <div
-                className="flex items-center justify-between rounded-md border p-3"
+                className="flex items-center justify-between rounded-lg border p-3"
                 style={{
                   backgroundColor: "var(--bg-surface)",
                   borderColor: "var(--border-subtle)",
@@ -294,7 +419,10 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     type="checkbox"
                     checked={draft.browserBridgeEnabled}
                     onChange={(e) =>
-                      setDraft({ ...draft, browserBridgeEnabled: e.target.checked })
+                      setDraft({
+                        ...draft,
+                        browserBridgeEnabled: e.target.checked,
+                      })
                     }
                   />
                   Enabled
@@ -302,7 +430,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               </div>
 
               <div
-                className="rounded-md border p-3 space-y-2"
+                className="rounded-lg border p-3 space-y-2"
                 style={{
                   backgroundColor: "var(--bg-surface)",
                   borderColor: "var(--border-subtle)",
@@ -329,14 +457,18 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px] hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-strong)" }}
                   >
-                    {copiedCode ? <Check size={14} style={{ color: "var(--emerald)" }} /> : <Copy size={14} />}
+                    {copiedCode ? (
+                      <Check size={14} style={{ color: "var(--emerald)" }} />
+                    ) : (
+                      <Copy size={14} />
+                    )}
                     {copiedCode ? "Copied" : "Copy code"}
                   </button>
                 </div>
               </div>
 
               <div
-                className="rounded-md border p-3 text-[12px] text-[var(--text-secondary)] space-y-1"
+                className="rounded-lg border p-3 text-[12px] text-[var(--text-secondary)] space-y-1"
                 style={{
                   backgroundColor: "var(--bg-surface)",
                   borderColor: "var(--border-subtle)",
@@ -345,15 +477,105 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 <div className="font-semibold text-[var(--text-primary)]">
                   Install Chrome / Edge / Brave Extension (MV3)
                 </div>
-                <div>1. Open <code>chrome://extensions</code> or <code>edge://extensions</code>.</div>
-                <div>2. Enable <strong>Developer mode</strong> and click <strong>Load unpacked</strong>.</div>
-                <div>3. Select the built folder <code>extension\dist</code> inside your VelocityDM project directory.</div>
+                <div>
+                  1. Open <code>chrome://extensions</code> or{" "}
+                  <code>edge://extensions</code>.
+                </div>
+                <div>
+                  2. Enable <strong>Developer mode</strong> and click{" "}
+                  <strong>Load unpacked</strong>.
+                </div>
+                <div>
+                  3. Select <code>extension/dist</code> from the VelocityDM folder.
+                </div>
               </div>
             </div>
           )}
 
           {tab === "packs" && (
             <div className="space-y-4">
+              {/* 1-Click Media Toolchain */}
+              <div
+                className="rounded-lg border p-3.5 space-y-2.5"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-semibold">
+                      YouTube / SoundCloud / Video Engine (yt-dlp &amp; ffmpeg)
+                    </div>
+                    <div className="text-[12px] text-[var(--text-secondary)]">
+                      Required for YouTube, SoundCloud, TikTok, Vimeo, X, and MP3 conversion.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={installingYtdlp}
+                    onClick={() => void handleInstallYtdlp()}
+                    className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12px] font-semibold text-white disabled:opacity-50"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  >
+                    {installingYtdlp ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <Download size={13} />
+                    )}
+                    {toolchain.ytdlpPath ? "Update yt-dlp" : "Install yt-dlp"}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+                  <div
+                    className="rounded border px-2.5 py-1.5"
+                    style={{
+                      backgroundColor: "var(--bg-canvas)",
+                      borderColor: "var(--border-subtle)",
+                    }}
+                  >
+                    <div className="text-[var(--text-muted)]">yt-dlp status</div>
+                    <div
+                      className="truncate font-mono"
+                      style={{
+                        color: toolchain.ytdlpPath
+                          ? "var(--emerald)"
+                          : "var(--amber)",
+                      }}
+                      title={toolchain.ytdlpPath ?? "Not installed"}
+                    >
+                      {toolchain.ytdlpPath ?? "Not installed (click Install)"}
+                    </div>
+                  </div>
+                  <div
+                    className="rounded border px-2.5 py-1.5"
+                    style={{
+                      backgroundColor: "var(--bg-canvas)",
+                      borderColor: "var(--border-subtle)",
+                    }}
+                  >
+                    <div className="text-[var(--text-muted)]">ffmpeg status</div>
+                    <div
+                      className="truncate font-mono"
+                      style={{
+                        color: toolchain.ffmpegPath
+                          ? "var(--emerald)"
+                          : "var(--text-secondary)",
+                      }}
+                      title={toolchain.ffmpegPath ?? "Optional (for MP3/MP4 merge)"}
+                    >
+                      {toolchain.ffmpegPath ?? "Optional (install via winget / brew)"}
+                    </div>
+                  </div>
+                </div>
+                {installMsg && (
+                  <div className="text-[11.5px] text-[var(--text-secondary)]">
+                    {installMsg}
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label className="mb-1 block text-[var(--text-secondary)]">
                   GitHub / HuggingFace mirror prefix (optional)
@@ -374,24 +596,28 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               </div>
 
               <div
-                className="rounded-md border p-3 space-y-2"
+                className="rounded-lg border p-3 space-y-2"
                 style={{
                   backgroundColor: "var(--bg-surface)",
                   borderColor: "var(--border-subtle)",
                 }}
               >
-                <div className="font-semibold">Registered Protocol Feature Packs</div>
+                <div className="font-semibold">Registered Protocol Packs</div>
                 <PackRow
                   name="HttpPack (Priority 10)"
-                  desc="Direct HTTP/HTTPS multi-segment (1–32 workers), NTFS sparse zero-merge, dynamic work-stealing."
+                  desc="Multi-segment direct HTTP/HTTPS (1–32 workers), zero-merge direct I/O, dynamic work-stealing."
                 />
                 <PackRow
                   name="HlsPack (Priority 20)"
-                  desc="Native .m3u8 HLS master/media playlist parser with parallel segment fetcher & automatic FFmpeg MP4 remux when installed."
+                  desc="Native .m3u8 HLS parser with disk-streamed parallel segments and automatic FFmpeg MP4 remux."
+                />
+                <PackRow
+                  name="GoogleDrivePack (Priority 25)"
+                  desc="Auto-resolves Google Drive public share links & virus-scan interstitials into multi-segment transfers."
                 />
                 <PackRow
                   name="YtDlpPack (Priority 30)"
-                  desc="YouTube, Bilibili, Vimeo, TikTok & Twitch extractor via yt-dlp binary on PATH or VelocityDM's bin folder."
+                  desc="YouTube, YouTube Music, SoundCloud, Bilibili, TikTok, Vimeo, Twitch & X video (MP4) or audio (MP3/M4A)."
                 />
               </div>
             </div>

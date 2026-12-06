@@ -11,7 +11,7 @@ import {
   AlertCircle,
   RefreshCw,
 } from "lucide-react";
-import type { RemoteFileDto } from "@protocol/index";
+import type { MediaFormat, RemoteFileDto } from "@protocol/index";
 import { useEngineStore } from "@/stores/useEngineStore";
 import { formatBytes } from "@/utils/format";
 
@@ -31,6 +31,7 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
   const [filename, setFilename] = useState("");
   const [categoryId, setCategoryId] = useState("");
   const [queueId, setQueueId] = useState("");
+  const [mediaFormat, setMediaFormat] = useState<MediaFormat>("auto");
   const [outputFolder, setOutputFolder] = useState("");
   const [recentFolders, setRecentFolders] = useState<string[]>([]);
   const [connections, setConnections] = useState(8);
@@ -154,6 +155,7 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
         outputFolder: outputFolder.trim() || null,
         categoryId: categoryId || null,
         queueId: queueId || null,
+        mediaFormat,
         connections,
         description: description.trim(),
         startImmediately,
@@ -219,8 +221,8 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
           </div>
         </div>
 
-        {/* Category, Queue & Connections Row */}
-        <div className="grid grid-cols-3 gap-3">
+        {/* Category, Format, Queue & Connections Row */}
+        <div className="grid grid-cols-2 gap-3">
           <div>
             <label className="mb-1 block text-[12px] font-medium text-[var(--text-secondary)]">
               Category
@@ -240,6 +242,27 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
                   {c.name}
                 </option>
               ))}
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-[12px] font-medium text-[var(--text-secondary)]">
+              Media format (YouTube / Audio)
+            </label>
+            <select
+              value={mediaFormat}
+              onChange={(e) => setMediaFormat(e.target.value as MediaFormat)}
+              className="w-full rounded-md border px-2.5 py-1.5 text-[12.5px] outline-none"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-strong)",
+              }}
+            >
+              <option value="auto">Auto (original)</option>
+              <option value="videoBest">Best Video (MP4)</option>
+              <option value="video1080p">Video 1080p (MP4)</option>
+              <option value="video720p">Video 720p (MP4)</option>
+              <option value="audioMp3">Audio MP3 (320k)</option>
+              <option value="audioM4a">Audio M4A</option>
             </select>
           </div>
           <div>

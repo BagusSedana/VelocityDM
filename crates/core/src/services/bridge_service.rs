@@ -444,6 +444,7 @@ async fn handle_connection(
                             output_folder: None,
                             category_id: None,
                             queue_id: None,
+                            media_format: None,
                             connections: None,
                             speed_limit_bps: None,
                             headers,

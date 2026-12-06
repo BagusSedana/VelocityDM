@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useEngineStore } from "@/stores/useEngineStore";
 import { SegmentBar } from "@/components/SegmentBar";
+import { SecurityBadge } from "@/components/SecurityBadge";
 import {
   formatBytes,
   formatEta,
@@ -30,6 +31,7 @@ export function ProgressWindow({ taskId }: { taskId: string }) {
     openFile,
     revealInExplorer,
     verifyChecksum,
+    rescanTaskSecurity,
     setTaskSpeedLimit,
   } = useEngineStore();
 
@@ -393,6 +395,30 @@ export function ProgressWindow({ taskId }: { taskId: string }) {
                   ETag: <span className="font-mono">{task.etag}</span>
                 </div>
               )}
+            </div>
+
+            <div
+              className="rounded-md border p-3 space-y-2"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-medium">Fast 3-Layer Security Shield</span>
+                <button
+                  type="button"
+                  disabled={task.status !== "completed"}
+                  onClick={() => void rescanTaskSecurity(task.id)}
+                  className="rounded border px-2.5 py-1 text-[12px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                  style={{ borderColor: "var(--border-strong)" }}
+                >
+                  Rescan file
+                </button>
+              </div>
+              <div>
+                <SecurityBadge report={task.securityReport} compact={false} />
+              </div>
             </div>
 
             <div

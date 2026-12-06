@@ -1,61 +1,58 @@
 # VelocityDM
 
-High-speed, clean-room Windows desktop download manager inspired by **Internet Download Manager (IDM)** and **Ghost Downloader 3**, built with **Rust (`tokio`)**, **Tauri v2**, **React 19 + TypeScript + Tailwind CSS v4**, and a **Chrome / Edge / Brave Manifest V3** browser extension.
+High-speed, clean-room cross-platform desktop download manager for **Windows** and **macOS Apple Silicon (M1 / M2 / M3 Pro)** inspired by Internet Download Manager (IDM) and Ghost Downloader 3 — built with **Rust (`tokio`)**, **Tauri v2**, **React 19 + TypeScript + Tailwind CSS v4**, and a **Chrome / Edge / Brave Manifest V3** browser extension.
 
 ## Key Features
 
+- **Seamless Quick-Paste Workspace & Multi-Window Architecture**
+  - Paste any download URL directly into the top command bar, choose **Auto / Video Best MP4 / 1080p / 720p / Audio MP3 (320k) / M4A**, and start in one click — or open the full **Download File Info**, dedicated **Download Progress**, **Batch**, **Scheduler**, and **Floating Drop Basket** windows.
 - **High-Speed Multi-Segment HTTP Core (`crates/core`)**
-  - Dynamic work-stealing across 1–32 concurrent connections (automatically splits the slowest active segment once a worker finishes).
-  - **Zero-merge direct positional I/O** (`FileExt::seek_write` + Windows NTFS sparse pre-allocation) — zero post-download merge wait or 2x disk overhead.
-  - Crash-safe atomic `.vdmmeta` resume files + SQLite WAL state persistence + ETag / Last-Modified validator checks + Relink expired download addresses without losing progress.
-  - Live global & per-download speed limiters (`CompositeLimiter`) without pausing active transfers.
-  - Built-in SHA-256 & MD5 integrity verification and GitHub / HuggingFace mirror prefix rewriting.
-- **IDM-Style Desktop Experience (`src-tauri` + `src/`)**
-  - Multi-window architecture: **Main Window** (toolbar, category & queue sidebar, sortable TanStack task table, live segment inspector), **Download File Info** dialog, dedicated **Download Progress** window (status + live per-connection telemetry + live speed limiter + checksum), and **Floating Drop Basket** (`always-on-top`).
-  - **Batch Downloads** with `[001-050]` & `[a-z]` range expansion and `.txt` URL list import.
-  - **Queues & Daily Scheduler** (`HH:MM` local clock start/stop, per-queue concurrency caps, post-queue Exit / Sleep / Hibernate / Shutdown actions).
-  - System tray integration, minimize-to-tray on close, Windows taskbar progress bar, and optional clipboard URL watcher.
+  - Dynamic work-stealing across 1–32 concurrent connections, **zero-merge direct positional I/O** (`seek_write` + NTFS sparse on Windows, `write_at` on macOS/Unix), crash-safe atomic `.vdmmeta`, SQLite WAL persistence, ETag/Last-Modified validation, Relink expired URLs, and live global + per-task speed limiters.
+- **Fast 3-Layer Download Security Shield (Zero Lag for Media!)**
+  - **Layer 1 (< 2 ms):** Local magic-byte vs. extension spoofing detector (catches `.mp4`/`.mp3`/`.pdf` files disguised over `MZ` Windows PE, macOS Mach-O, ELF, or shell/batch scripts), double-extension (`movie.mp4.exe`) and Unicode RTLO (`U+202E`) detector, plus OS Mark-of-the-Web (`Zone.Identifier` on Windows / `com.apple.quarantine` on macOS).
+  - **Layer 2 (~150 ms, zero file upload):** Fast streaming SHA-256 + instant hash reputation check against **MalwareBazaar** (free, no key) and optional **VirusTotal v3** API key.
+  - **Layer 3 (Smart Selective OS AV):** Runs Windows Defender (`MpCmdRun.exe`) / macOS Gatekeeper Quarantine **only** on executables, archives, and suspicious files — verified MP3/MP4/images skip heavy AV so everyday downloads complete instantaneously.
+- **Universal Non-DRM Protocol Feature Packs**
+  - `HttpPack` (10): direct HTTP/HTTPS multi-segment engine.
+  - `HlsPack` (20): native `.m3u8` master/media playlist parser, disk-streamed parallel segment downloader, `#EXT-X-MAP` support, encrypted-stream guard, and automatic `ffmpeg` MP4 remux.
+  - `GoogleDrivePack` (25): auto-resolves `drive.google.com` public share links and large-file virus-scan confirmation forms into multi-segment transfers.
+  - `YtDlpPack` (30): YouTube, YouTube Music, SoundCloud, Bilibili, TikTok, Vimeo, Twitch, X/Twitter, Reddit & more with MP4/MP3 output and **1-click `yt-dlp` installation** inside **Options → Media & mirrors**. *(DRM-protected streaming services such as Spotify are intentionally not bypassed.)*
 - **Browser Integration (`extension/`)**
-  - Manifest V3 extension for Chrome, Edge, and Brave with `chrome.downloads.onDeterminingFilename` interception (forwarding `Cookie`, `Referer`, and `User-Agent`), right-click context menu, `Alt`-click bypass, and automatic video/HLS media sniffer with floating page overlay.
-  - Authenticated Local WebSocket Bridge (`127.0.0.1:17320..17324`) with strict `Origin` header enforcement, 40-bit pairing code (`VDM-XXXX-XXXX`), brute-force lockout, and persistent auth token.
-- **Protocol Feature Packs**
-  - `HttpPack` (priority 10): direct HTTP/HTTPS multi-segment engine.
-  - `HlsPack` (priority 20): native `.m3u8` master/media playlist parser, disk-streamed parallel segment downloader, `#EXT-X-MAP` support, and automatic `ffmpeg` MP4 remux when installed.
-  - `YtDlpPack` (priority 30): YouTube, Bilibili, Vimeo, TikTok & Twitch downloads via `yt-dlp` (on `PATH` or inside VelocityDM's `bin` folder).
+  - Chrome / Edge / Brave Manifest V3 extension with `onDeterminingFilename` interception (forwarding `Cookie`, `Referer`, `User-Agent`), `Alt`-click bypass, context menu, and video/HLS media sniffer connected over an authenticated Local WebSocket Bridge (`127.0.0.1:17320..17324`, 40-bit pairing code `VDM-XXXX-XXXX`, brute-force lockout).
 
-## Quick Start
+## Installation & Usage
 
-### 1. Run Standalone Desktop App (Windows)
-Open Windows File Explorer and double-click:
+### Windows (x64)
+Download from [GitHub Releases](../../releases) or run the built standalone executable via **Windows File Explorer**:
 ```
 target\release\velocity-dm.exe
 ```
 
-### 2. Install Browser Extension (Chrome / Edge / Brave)
+### macOS Apple Silicon (M1 / M2 / M3 Pro)
+Download `VelocityDM_*_aarch64.dmg` from [GitHub Releases](../../releases) (or GitHub Actions artifacts), drag **VelocityDM.app** to Applications, and install optional `ffmpeg` via Homebrew if desired:
+```bash
+brew install ffmpeg yt-dlp
+```
+*(VelocityDM automatically checks `/opt/homebrew/bin`, `/usr/local/bin`, and its own app `bin/` folder.)*
+
+### Chrome / Edge / Brave Extension (MV3)
 1. Open `chrome://extensions` or `edge://extensions`.
 2. Enable **Developer mode** and click **Load unpacked**.
-3. Select the folder `extension\dist`.
-4. Open **Options → Browser extension** inside VelocityDM, copy the pairing code (`VDM-XXXX-XXXX`), and enter it once in the extension popup.
+3. Select the built folder `extension/dist`.
+4. In VelocityDM open **Options → Browser extension**, copy the pairing code (`VDM-XXXX-XXXX`), and enter it once in the extension popup.
 
-### 3. Optional Media Binaries
-Place `yt-dlp.exe` and/or `ffmpeg.exe` on your system `PATH` (or in `%APPDATA%\com.velocitydm.desktop\bin\`) to enable YouTube/Bilibili extraction and automatic HLS → MP4 remuxing.
+## Development & Verification
 
-## Development & Testing
-
-```powershell
+```bash
 # Rust core + Tauri workspace tests
 cargo test --workspace
 
-# Desktop frontend tests + production bundle
-npm.cmd test
-npm.cmd run build
+# Desktop frontend tests & production build
+npm test && npm run build
 
-# Browser extension tests + MV3 bundle
-Push-Location extension
-npm.cmd test
-npm.cmd run build
-Pop-Location
+# Browser extension tests & MV3 bundle
+npm --prefix extension test && npm --prefix extension run build
 
-# Build standalone Windows release executable
-npm.cmd run tauri build -- --no-bundle
+# Build desktop app locally
+npx tauri build
 ```

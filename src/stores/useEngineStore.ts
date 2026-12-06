@@ -11,7 +11,9 @@ import type {
   DownloadQueueDto,
   EngineEventDto,
   RemoteFileDto,
+  SecurityReportDto,
   TaskDto,
+  ToolchainStatusDto,
 } from "@protocol/index";
 
 interface EngineStore {
@@ -20,6 +22,7 @@ interface EngineStore {
   queues: DownloadQueueDto[];
   settings: AppSettingsDto | null;
   bridgeStatus: BridgeStatusDto;
+  toolchain: ToolchainStatusDto;
   selectedTaskIds: string[];
   activeFilter: string; // "all" | "unfinished" | "finished" | categoryId | "queue:<id>"
   searchQuery: string;
@@ -60,6 +63,8 @@ interface EngineStore {
   stopQueue: (id: string) => Promise<void>;
   upsertCategory: (category: CategoryDto) => Promise<void>;
   verifyChecksum: (id: string, algorithm: ChecksumAlgorithm) => Promise<string>;
+  rescanTaskSecurity: (id: string) => Promise<SecurityReportDto>;
+  installYtDlp: () => Promise<ToolchainStatusDto>;
   relinkTask: (id: string, newUrl: string) => Promise<TaskDto>;
   openFile: (id: string) => Promise<void>;
   revealInExplorer: (id: string) => Promise<void>;
@@ -90,6 +95,7 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
   queues: [],
   settings: null,
   bridgeStatus: { listeningPort: null, connectedClients: 0 },
+  toolchain: { ytdlpPath: null, ffmpegPath: null },
   selectedTaskIds: [],
   activeFilter: "all",
   searchQuery: "",
@@ -103,7 +109,7 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
     if (initInFlight) return initInFlight;
     initInFlight = (async () => {
       try {
-        const [tasks, categories, settings, queues, bridgeStatus] =
+        const [tasks, categories, settings, queues, bridgeStatus, toolchain] =
           await Promise.all([
             invoke<TaskDto[]>("list_tasks"),
             invoke<CategoryDto[]>("list_categories"),
@@ -112,6 +118,10 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
             invoke<BridgeStatusDto>("get_bridge_status").catch(() => ({
               listeningPort: null,
               connectedClients: 0,
+            })),
+            invoke<ToolchainStatusDto>("get_toolchain_status").catch(() => ({
+              ytdlpPath: null,
+              ffmpegPath: null,
             })),
           ]);
 
@@ -128,6 +138,7 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
             listeningPort: null,
             connectedClients: 0,
           },
+          toolchain: toolchain ?? { ytdlpPath: null, ffmpegPath: null },
           theme: resolvedTheme,
           initialized: true,
         });
@@ -363,6 +374,26 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
   verifyChecksum: async (id, algorithm) => {
     try {
       return await invoke<string>("verify_checksum", { id, algorithm });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+      throw err;
+    }
+  },
+
+  rescanTaskSecurity: async (id) => {
+    try {
+      return await invoke<SecurityReportDto>("rescan_task_security", { id });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+      throw err;
+    }
+  },
+
+  installYtDlp: async () => {
+    try {
+      const status = await invoke<ToolchainStatusDto>("install_ytdlp");
+      set({ toolchain: status });
+      return status;
     } catch (err) {
       set({ errorBanner: String(err) });
       throw err;

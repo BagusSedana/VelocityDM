@@ -1,11 +1,14 @@
 use crate::error::CoreError;
 use crate::events::EngineEvent;
 use crate::models::{
-    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, DownloadQueue, RemoteFile, Task,
+    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, DownloadQueue, RemoteFile,
+    SecurityReport, Task, ToolchainStatus,
 };
+use crate::packs::gdrive_pack::GoogleDrivePack;
 use crate::packs::hls_pack::HlsPack;
 use crate::packs::http_pack::HttpPack;
 use crate::packs::ytdlp_pack::YtDlpPack;
+use crate::platform::{find_binary, install_ytdlp_binary};
 use crate::services::bridge_service::{BrowserBridgeService, CANDIDATE_BRIDGE_PORTS};
 use crate::services::category_service::CategoryService;
 use crate::services::pack_registry::PackRegistry;
@@ -21,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 
 pub struct Engine {
+    data_dir: PathBuf,
     store: Arc<StateStore>,
     categories: Arc<CategoryService>,
     task_service: Arc<TaskService>,
@@ -42,14 +46,20 @@ impl Engine {
         let settings = store.get_settings()?;
         let global_limiter = Arc::new(TokenBucketLimiter::new(settings.speed_limit_bps));
 
-        let transport = Arc::new(ReqwestTransport::new()?);
+        let transport: Arc<dyn crate::transport::HttpTransport> =
+            Arc::new(ReqwestTransport::new()?);
+        let http_pack = Arc::new(HttpPack::new(Arc::clone(&transport)));
         let mut registry = PackRegistry::new();
-        registry.register(Arc::new(HttpPack::new(Arc::clone(&transport) as _)));
+        registry.register(Arc::clone(&http_pack) as _);
         registry.register(Arc::new(HlsPack::new(
-            transport,
+            Arc::clone(&transport),
             Some(data_dir.clone()),
         )));
-        registry.register(Arc::new(YtDlpPack::new(Some(data_dir))));
+        registry.register(Arc::new(GoogleDrivePack::new(
+            transport,
+            http_pack,
+        )));
+        registry.register(Arc::new(YtDlpPack::new(Some(data_dir.clone()))));
         let packs = Arc::new(registry);
 
         let (events_tx, _) = broadcast::channel(512);
@@ -75,6 +85,7 @@ impl Engine {
         };
 
         Ok(Arc::new(Self {
+            data_dir,
             store,
             categories,
             task_service,
@@ -174,6 +185,24 @@ impl Engine {
         algo: ChecksumAlgorithm,
     ) -> Result<String, CoreError> {
         self.task_service.verify_checksum(id, algo).await
+    }
+
+    pub async fn rescan_task_security(&self, id: &str) -> Result<SecurityReport, CoreError> {
+        self.task_service.rescan_task_security(id).await
+    }
+
+    pub fn get_toolchain_status(&self) -> ToolchainStatus {
+        ToolchainStatus {
+            ytdlp_path: find_binary("yt-dlp", Some(&self.data_dir))
+                .map(|p| p.to_string_lossy().into_owned()),
+            ffmpeg_path: find_binary("ffmpeg", Some(&self.data_dir))
+                .map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    pub async fn install_ytdlp(&self) -> Result<ToolchainStatus, CoreError> {
+        let _ = install_ytdlp_binary(&self.data_dir).await?;
+        Ok(self.get_toolchain_status())
     }
 
     pub async fn relink_task(

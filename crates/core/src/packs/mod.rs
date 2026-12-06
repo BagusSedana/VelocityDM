@@ -1,9 +1,10 @@
+pub mod gdrive_pack;
 pub mod hls_pack;
 pub mod http_pack;
 pub mod ytdlp_pack;
 
 use crate::error::CoreError;
-use crate::models::{RemoteFile, SegmentState};
+use crate::models::{MediaFormat, RemoteFile, SegmentState};
 use crate::speed_limiter::CompositeLimiter;
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -26,6 +27,7 @@ pub struct DownloadRequest {
     pub target_path: PathBuf,
     pub headers: BTreeMap<String, String>,
     pub connections: u8,
+    pub media_format: MediaFormat,
     pub speed_limiter: Arc<CompositeLimiter>,
     pub cancel_rx: watch::Receiver<bool>,
     pub on_progress: Arc<dyn Fn(ProgressReport) + Send + Sync>,

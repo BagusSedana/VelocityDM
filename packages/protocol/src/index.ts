@@ -22,6 +22,42 @@ export type ChecksumAlgorithm = "sha256" | "md5";
 
 export type PostQueueAction = "none" | "exitApp" | "sleep" | "hibernate" | "shutdown";
 
+export type MediaFormat =
+  | "auto"
+  | "videoBest"
+  | "video1080p"
+  | "video720p"
+  | "audioMp3"
+  | "audioM4a";
+
+export type SecurityStatus =
+  | "pending"
+  | "scanning"
+  | "clean"
+  | "warning"
+  | "malicious"
+  | "skipped";
+
+export interface SecurityReportDto {
+  status: SecurityStatus;
+  sha256: string | null;
+  magicType: string | null;
+  spoofingDetected: boolean;
+  suspiciousFilename: boolean;
+  reputationChecked: boolean;
+  reputationSource: string | null;
+  reputationHits: number;
+  avScanned: boolean;
+  avEngine: string | null;
+  summary: string;
+  scanDurationMs: number;
+}
+
+export interface ToolchainStatusDto {
+  ytdlpPath: string | null;
+  ffmpegPath: string | null;
+}
+
 export interface SegmentDto {
   index: number;
   start: number;
@@ -86,6 +122,7 @@ export interface TaskDto {
   categoryId: string;
   queueId: string | null;
   packId: string;
+  mediaFormat: MediaFormat;
   status: TaskStatus;
   totalSize: number | null;
   downloadedBytes: number;
@@ -99,6 +136,7 @@ export interface TaskDto {
   lastModified: string | null;
   errorMessage: string | null;
   checksums: Partial<Record<ChecksumAlgorithm, string>>;
+  securityReport: SecurityReportDto | null;
   description: string;
   createdAt: number;
   updatedAt: number;
@@ -113,6 +151,7 @@ export interface AddTaskOptionsDto {
   outputFolder?: string | null;
   categoryId?: string | null;
   queueId?: string | null;
+  mediaFormat?: MediaFormat | null;
   connections?: number | null;
   speedLimitBps?: number | null;
   headers?: Record<string, string>;
@@ -135,6 +174,10 @@ export interface AppSettingsDto {
   browserBridgeEnabled: boolean;
   pairingCode: string;
   bridgeToken: string;
+  securityScanEnabled: boolean;
+  securityHashLookupEnabled: boolean;
+  securityDeepAvForExecutables: boolean;
+  virustotalApiKey: string;
 }
 
 export type EngineEventDto =

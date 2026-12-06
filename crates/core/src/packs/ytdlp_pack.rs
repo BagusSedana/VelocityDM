@@ -1,6 +1,6 @@
 use crate::error::CoreError;
 use crate::file_writer::sanitize_filename;
-use crate::models::RemoteFile;
+use crate::models::{MediaFormat, RemoteFile};
 use crate::packs::{DownloadPack, DownloadRequest, DownloadResult, ProgressReport};
 use crate::platform::find_binary;
 use async_trait::async_trait;
@@ -19,15 +19,44 @@ const MEDIA_SITE_HOSTS: &[&str] = &[
     "youtube.com",
     "www.youtube.com",
     "m.youtube.com",
+    "music.youtube.com",
     "youtu.be",
     "bilibili.com",
     "www.bilibili.com",
     "b23.tv",
+    "soundcloud.com",
+    "www.soundcloud.com",
+    "m.soundcloud.com",
     "vimeo.com",
+    "www.vimeo.com",
     "tiktok.com",
     "www.tiktok.com",
+    "vm.tiktok.com",
     "twitch.tv",
     "www.twitch.tv",
+    "clips.twitch.tv",
+    "dailymotion.com",
+    "www.dailymotion.com",
+    "dai.ly",
+    "facebook.com",
+    "www.facebook.com",
+    "fb.watch",
+    "instagram.com",
+    "www.instagram.com",
+    "x.com",
+    "www.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "reddit.com",
+    "www.reddit.com",
+    "v.redd.it",
+    "rumble.com",
+    "www.rumble.com",
+    "bandcamp.com",
+    "mixcloud.com",
+    "www.mixcloud.com",
+    "ted.com",
+    "www.ted.com",
 ];
 
 pub struct YtDlpPack {
@@ -42,7 +71,7 @@ impl YtDlpPack {
     fn resolve_ytdlp(&self) -> Result<PathBuf, CoreError> {
         find_binary("yt-dlp", self.app_data_dir.as_deref()).ok_or_else(|| {
             CoreError::Other(
-                "yt-dlp binary not found. Install yt-dlp on PATH or place yt-dlp.exe in VelocityDM's bin folder."
+                "yt-dlp is not installed yet. Open Options -> Media & mirrors and click 'Install yt-dlp' (1-click setup)."
                     .to_string(),
             )
         })
@@ -156,14 +185,68 @@ impl DownloadPack for YtDlpPack {
             "download:VDM_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s",
         ]);
 
-        if let Some(ext) = req
-            .target_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-        {
-            if matches!(ext.as_str(), "mp4" | "mkv" | "webm") {
-                cmd.args(["--merge-output-format", &ext]);
+        if let Some(ffmpeg) = find_binary("ffmpeg", self.app_data_dir.as_deref()) {
+            if let Some(dir) = ffmpeg.parent() {
+                cmd.arg("--ffmpeg-location").arg(dir);
+            }
+        }
+
+        match req.media_format {
+            MediaFormat::AudioMp3 => {
+                cmd.args([
+                    "-x",
+                    "--audio-format",
+                    "mp3",
+                    "--audio-quality",
+                    "0",
+                    "--embed-metadata",
+                ]);
+            }
+            MediaFormat::AudioM4a => {
+                cmd.args([
+                    "-x",
+                    "--audio-format",
+                    "m4a",
+                    "--audio-quality",
+                    "0",
+                    "--embed-metadata",
+                ]);
+            }
+            MediaFormat::Video1080p => {
+                cmd.args([
+                    "-f",
+                    "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                    "--merge-output-format",
+                    "mp4",
+                ]);
+            }
+            MediaFormat::Video720p => {
+                cmd.args([
+                    "-f",
+                    "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+                    "--merge-output-format",
+                    "mp4",
+                ]);
+            }
+            MediaFormat::VideoBest => {
+                cmd.args([
+                    "-f",
+                    "bestvideo+bestaudio/best",
+                    "--merge-output-format",
+                    "mp4",
+                ]);
+            }
+            MediaFormat::Auto => {
+                if let Some(ext) = req
+                    .target_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                {
+                    if matches!(ext.as_str(), "mp4" | "mkv" | "webm") {
+                        cmd.args(["--merge-output-format", &ext]);
+                    }
+                }
             }
         }
 

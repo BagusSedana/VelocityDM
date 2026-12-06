@@ -1,0 +1,143 @@
+name: Build & Release VelocityDM (Windows + macOS Apple Silicon M3 Pro)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-suite:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Install dependencies (desktop + extension)
+        run: |
+          npm ci
+          npm --prefix extension ci
+
+      - name: Run frontend & extension unit tests
+        run: |
+          npm test
+          npm --prefix extension test
+          npm run build
+          npm --prefix extension run build
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+  build-desktop:
+    name: Build (${{ matrix.label }})
+    needs: test-suite
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (M1/M2/M3 Pro)
+            os: macos-14
+            target: aarch64-apple-darwin
+            artifact_name: VelocityDM-macOS-AppleSilicon-M3
+            bundle_paths: |
+              target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+              target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
+          - label: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: VelocityDM-Windows-x64
+            bundle_paths: |
+              target/x86_64-pc-windows-msvc/release/velocity-dm.exe
+              target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+              target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix extension ci
+          npm --prefix extension run build
+
+      - name: Build Tauri app (${{ matrix.target }})
+        run: npx tauri build --target ${{ matrix.target }}
+
+      - name: Package macOS .app archive if present
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          APP_DIR="target/${{ matrix.target }}/release/bundle/macos"
+          if [ -d "$APP_DIR/VelocityDM.app" ]; then
+            tar -czf "$APP_DIR/VelocityDM-macOS-AppleSilicon.app.tar.gz" -C "$APP_DIR" VelocityDM.app
+          fi
+
+      - name: Upload desktop build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.bundle_paths }}
+          if-no-files-found: warn
+
+      - name: Upload MV3 browser extension artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VelocityDM-Browser-Extension-MV3
+          path: extension/dist/**
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Zip browser extension
+        run: |
+          cd release-artifacts/VelocityDM-Browser-Extension-MV3
+          zip -r ../VelocityDM-Browser-Extension-MV3.zip .
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/VelocityDM-macOS-AppleSilicon-M3/*.dmg
+            release-artifacts/VelocityDM-macOS-AppleSilicon-M3/*.tar.gz
+            release-artifacts/VelocityDM-Windows-x64/*.exe
+            release-artifacts/VelocityDM-Windows-x64/*.msi
+            release-artifacts/VelocityDM-Browser-Extension-MV3.zip

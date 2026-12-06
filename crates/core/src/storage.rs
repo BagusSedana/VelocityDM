@@ -1,6 +1,7 @@
 use crate::error::CoreError;
 use crate::models::{
-    AppSettings, Category, ChecksumAlgorithm, DownloadQueue, PostQueueAction, Task, TaskStatus,
+    AppSettings, Category, ChecksumAlgorithm, DownloadQueue, MediaFormat, PostQueueAction,
+    SecurityReport, Task, TaskStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
@@ -33,6 +34,7 @@ impl StateStore {
                 category_id TEXT NOT NULL,
                 queue_id TEXT,
                 pack_id TEXT NOT NULL,
+                media_format TEXT NOT NULL DEFAULT 'auto',
                 status TEXT NOT NULL,
                 total_size INTEGER,
                 downloaded_bytes INTEGER NOT NULL DEFAULT 0,
@@ -44,6 +46,7 @@ impl StateStore {
                 last_modified TEXT,
                 error_message TEXT,
                 checksums_json TEXT NOT NULL DEFAULT '{}',
+                security_json TEXT,
                 description TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
@@ -95,6 +98,15 @@ impl StateStore {
                 [],
             )?;
         }
+        if !existing_cols.contains("media_format") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN media_format TEXT NOT NULL DEFAULT 'auto'",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("security_json") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN security_json TEXT", [])?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -111,13 +123,18 @@ impl StateStore {
         let conn = self.conn.lock().expect("state store mutex poisoned");
         let headers_json = serde_json::to_string(&task.headers)?;
         let checksums_json = serde_json::to_string(&task.checksums)?;
+        let security_json = task
+            .security_report
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         conn.execute(
             "INSERT INTO tasks (
                 id, url, referer_url, filename, output_folder, category_id, queue_id, pack_id,
-                status, total_size, downloaded_bytes, speed_limit_bps, supports_range, connections,
-                headers_json, etag, last_modified, error_message, checksums_json,
+                media_format, status, total_size, downloaded_bytes, speed_limit_bps, supports_range, connections,
+                headers_json, etag, last_modified, error_message, checksums_json, security_json,
                 description, created_at, updated_at, completed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 task.id,
                 task.url,
@@ -127,6 +144,7 @@ impl StateStore {
                 task.category_id,
                 task.queue_id,
                 task.pack_id,
+                task.media_format.as_str(),
                 task.status.as_str(),
                 task.total_size.map(|v| v as i64),
                 task.downloaded_bytes as i64,
@@ -138,6 +156,7 @@ impl StateStore {
                 task.last_modified,
                 task.error_message,
                 checksums_json,
+                security_json,
                 task.description,
                 task.created_at,
                 task.updated_at,
@@ -151,6 +170,11 @@ impl StateStore {
         let conn = self.conn.lock().expect("state store mutex poisoned");
         let headers_json = serde_json::to_string(&task.headers)?;
         let checksums_json = serde_json::to_string(&task.checksums)?;
+        let security_json = task
+            .security_report
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         conn.execute(
             "UPDATE tasks SET
                 url = ?2,
@@ -160,20 +184,22 @@ impl StateStore {
                 category_id = ?6,
                 queue_id = ?7,
                 pack_id = ?8,
-                status = ?9,
-                total_size = ?10,
-                downloaded_bytes = ?11,
-                speed_limit_bps = ?12,
-                supports_range = ?13,
-                connections = ?14,
-                headers_json = ?15,
-                etag = ?16,
-                last_modified = ?17,
-                error_message = ?18,
-                checksums_json = ?19,
-                description = ?20,
-                updated_at = ?21,
-                completed_at = ?22
+                media_format = ?9,
+                status = ?10,
+                total_size = ?11,
+                downloaded_bytes = ?12,
+                speed_limit_bps = ?13,
+                supports_range = ?14,
+                connections = ?15,
+                headers_json = ?16,
+                etag = ?17,
+                last_modified = ?18,
+                error_message = ?19,
+                checksums_json = ?20,
+                security_json = ?21,
+                description = ?22,
+                updated_at = ?23,
+                completed_at = ?24
              WHERE id = ?1",
             params![
                 task.id,
@@ -184,6 +210,7 @@ impl StateStore {
                 task.category_id,
                 task.queue_id,
                 task.pack_id,
+                task.media_format.as_str(),
                 task.status.as_str(),
                 task.total_size.map(|v| v as i64),
                 task.downloaded_bytes as i64,
@@ -195,6 +222,7 @@ impl StateStore {
                 task.last_modified,
                 task.error_message,
                 checksums_json,
+                security_json,
                 task.description,
                 task.updated_at,
                 task.completed_at,
@@ -207,8 +235,8 @@ impl StateStore {
         let conn = self.conn.lock().expect("state store mutex poisoned");
         conn.query_row(
             "SELECT id, url, referer_url, filename, output_folder, category_id, queue_id, pack_id,
-                    status, total_size, downloaded_bytes, speed_limit_bps, supports_range, connections,
-                    headers_json, etag, last_modified, error_message, checksums_json,
+                    media_format, status, total_size, downloaded_bytes, speed_limit_bps, supports_range, connections,
+                    headers_json, etag, last_modified, error_message, checksums_json, security_json,
                     description, created_at, updated_at, completed_at
              FROM tasks WHERE id = ?1",
             params![id],
@@ -222,8 +250,8 @@ impl StateStore {
         let conn = self.conn.lock().expect("state store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, url, referer_url, filename, output_folder, category_id, queue_id, pack_id,
-                    status, total_size, downloaded_bytes, speed_limit_bps, supports_range, connections,
-                    headers_json, etag, last_modified, error_message, checksums_json,
+                    media_format, status, total_size, downloaded_bytes, speed_limit_bps, supports_range, connections,
+                    headers_json, etag, last_modified, error_message, checksums_json, security_json,
                     description, created_at, updated_at, completed_at
              FROM tasks ORDER BY created_at DESC",
         )?;
@@ -428,18 +456,23 @@ impl StateStore {
 }
 
 fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
-    let status_str: String = row.get(8)?;
-    let total_size: Option<i64> = row.get(9)?;
-    let downloaded_bytes: i64 = row.get(10)?;
-    let speed_limit_bps: i64 = row.get(11)?;
-    let supports_range: i32 = row.get(12)?;
-    let connections: i32 = row.get(13)?;
-    let headers_json: String = row.get(14)?;
-    let checksums_json: String = row.get(18)?;
+    let media_fmt_str: String = row.get(8)?;
+    let status_str: String = row.get(9)?;
+    let total_size: Option<i64> = row.get(10)?;
+    let downloaded_bytes: i64 = row.get(11)?;
+    let speed_limit_bps: i64 = row.get(12)?;
+    let supports_range: i32 = row.get(13)?;
+    let connections: i32 = row.get(14)?;
+    let headers_json: String = row.get(15)?;
+    let checksums_json: String = row.get(19)?;
+    let security_json: Option<String> = row.get(20)?;
 
     let headers: BTreeMap<String, String> = serde_json::from_str(&headers_json).unwrap_or_default();
     let checksums: BTreeMap<ChecksumAlgorithm, String> =
         serde_json::from_str(&checksums_json).unwrap_or_default();
+    let security_report: Option<SecurityReport> = security_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
 
     Ok(Task {
         id: row.get(0)?,
@@ -450,6 +483,7 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         category_id: row.get(5)?,
         queue_id: row.get(6)?,
         pack_id: row.get(7)?,
+        media_format: MediaFormat::from_db_str(&media_fmt_str),
         status: TaskStatus::from_db_str(&status_str),
         total_size: total_size.map(|v| v.max(0) as u64),
         downloaded_bytes: downloaded_bytes.max(0) as u64,
@@ -459,14 +493,15 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         supports_range: supports_range != 0,
         connections: connections.clamp(1, 32) as u8,
         headers,
-        etag: row.get(15)?,
-        last_modified: row.get(16)?,
-        error_message: row.get(17)?,
+        etag: row.get(16)?,
+        last_modified: row.get(17)?,
+        error_message: row.get(18)?,
         checksums,
-        description: row.get(19)?,
-        created_at: row.get(20)?,
-        updated_at: row.get(21)?,
-        completed_at: row.get(22)?,
+        security_report,
+        description: row.get(21)?,
+        created_at: row.get(22)?,
+        updated_at: row.get(23)?,
+        completed_at: row.get(24)?,
         segments: Vec::new(),
     })
 }

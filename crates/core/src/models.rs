@@ -132,6 +132,78 @@ impl PostQueueAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum MediaFormat {
+    #[default]
+    Auto,
+    VideoBest,
+    Video1080p,
+    Video720p,
+    AudioMp3,
+    AudioM4a,
+}
+
+impl MediaFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MediaFormat::Auto => "auto",
+            MediaFormat::VideoBest => "videoBest",
+            MediaFormat::Video1080p => "video1080p",
+            MediaFormat::Video720p => "video720p",
+            MediaFormat::AudioMp3 => "audioMp3",
+            MediaFormat::AudioM4a => "audioM4a",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "videoBest" => MediaFormat::VideoBest,
+            "video1080p" => MediaFormat::Video1080p,
+            "video720p" => MediaFormat::Video720p,
+            "audioMp3" => MediaFormat::AudioMp3,
+            "audioM4a" => MediaFormat::AudioM4a,
+            _ => MediaFormat::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SecurityStatus {
+    #[default]
+    Pending,
+    Scanning,
+    Clean,
+    Warning,
+    Malicious,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityReport {
+    pub status: SecurityStatus,
+    pub sha256: Option<String>,
+    pub magic_type: Option<String>,
+    pub spoofing_detected: bool,
+    pub suspicious_filename: bool,
+    pub reputation_checked: bool,
+    pub reputation_source: Option<String>,
+    pub reputation_hits: u32,
+    pub av_scanned: bool,
+    pub av_engine: Option<String>,
+    pub summary: String,
+    pub scan_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolchainStatus {
+    pub ytdlp_path: Option<String>,
+    pub ffmpeg_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadQueue {
@@ -182,6 +254,8 @@ pub struct Task {
     #[serde(default)]
     pub queue_id: Option<String>,
     pub pack_id: String,
+    #[serde(default)]
+    pub media_format: MediaFormat,
     pub status: TaskStatus,
     pub total_size: Option<u64>,
     pub downloaded_bytes: u64,
@@ -196,6 +270,8 @@ pub struct Task {
     pub last_modified: Option<String>,
     pub error_message: Option<String>,
     pub checksums: BTreeMap<ChecksumAlgorithm, String>,
+    #[serde(default)]
+    pub security_report: Option<SecurityReport>,
     pub description: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -224,6 +300,8 @@ pub struct AddTaskOptions {
     pub category_id: Option<String>,
     #[serde(default)]
     pub queue_id: Option<String>,
+    #[serde(default)]
+    pub media_format: Option<MediaFormat>,
     #[serde(default)]
     pub connections: Option<u8>,
     #[serde(default)]
@@ -279,6 +357,14 @@ pub struct AppSettings {
     pub pairing_code: String,
     #[serde(default = "default_bridge_token")]
     pub bridge_token: String,
+    #[serde(default = "default_true")]
+    pub security_scan_enabled: bool,
+    #[serde(default = "default_true")]
+    pub security_hash_lookup_enabled: bool,
+    #[serde(default = "default_true")]
+    pub security_deep_av_for_executables: bool,
+    #[serde(default)]
+    pub virustotal_api_key: String,
 }
 
 impl Default for AppSettings {
@@ -297,6 +383,10 @@ impl Default for AppSettings {
             browser_bridge_enabled: true,
             pairing_code: default_pairing_code(),
             bridge_token: default_bridge_token(),
+            security_scan_enabled: true,
+            security_hash_lookup_enabled: true,
+            security_deep_av_for_executables: true,
+            virustotal_api_key: String::new(),
         }
     }
 }

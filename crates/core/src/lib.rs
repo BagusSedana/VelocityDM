@@ -7,6 +7,7 @@ pub mod file_writer;
 pub mod models;
 pub mod packs;
 pub mod platform;
+pub mod security;
 pub mod services;
 pub mod speed_limiter;
 pub mod storage;

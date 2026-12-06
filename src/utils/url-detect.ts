@@ -1,0 +1,61 @@
+export interface DetectedSource {
+  label: string;
+  kind: "direct" | "gdrive" | "media" | "hls" | "drm_unsupported";
+}
+
+const MEDIA_HOSTS = [
+  "youtube.com",
+  "youtu.be",
+  "bilibili.com",
+  "b23.tv",
+  "soundcloud.com",
+  "vimeo.com",
+  "tiktok.com",
+  "twitch.tv",
+  "dailymotion.com",
+  "dai.ly",
+  "facebook.com",
+  "fb.watch",
+  "instagram.com",
+  "x.com",
+  "twitter.com",
+  "reddit.com",
+  "v.redd.it",
+  "rumble.com",
+  "bandcamp.com",
+  "mixcloud.com",
+  "ted.com",
+];
+
+export function detectUrlSource(raw: string): DetectedSource | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+
+  if (host === "spotify.com" || host.endsWith(".spotify.com")) {
+    return { label: "Spotify (DRM protected)", kind: "drm_unsupported" };
+  }
+  if (host === "drive.google.com" || host === "drive.usercontent.google.com") {
+    return { label: "Google Drive", kind: "gdrive" };
+  }
+  if (parsed.pathname.toLowerCase().endsWith(".m3u8")) {
+    return { label: "HLS stream", kind: "hls" };
+  }
+  if (MEDIA_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) {
+    if (host.includes("youtu")) return { label: "YouTube", kind: "media" };
+    if (host.includes("soundcloud")) return { label: "SoundCloud", kind: "media" };
+    if (host.includes("bilibili") || host === "b23.tv") return { label: "Bilibili", kind: "media" };
+    if (host.includes("tiktok")) return { label: "TikTok", kind: "media" };
+    if (host.includes("vimeo")) return { label: "Vimeo", kind: "media" };
+    return { label: "Media site", kind: "media" };
+  }
+  return { label: "Direct link", kind: "direct" };
+}

@@ -1,0 +1,32 @@
+import { describe, expect, it } from "vitest";
+import { detectUrlSource } from "./url-detect";
+
+describe("detectUrlSource", () => {
+  it("identifies Google Drive, YouTube, SoundCloud, HLS, direct links, and flags Spotify DRM", () => {
+    expect(
+      detectUrlSource("https://drive.google.com/file/d/1AbC_123/view?usp=sharing"),
+    ).toEqual({ label: "Google Drive", kind: "gdrive" });
+
+    expect(
+      detectUrlSource("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+    ).toEqual({ label: "YouTube", kind: "media" });
+
+    expect(
+      detectUrlSource("https://soundcloud.com/artist/track-name"),
+    ).toEqual({ label: "SoundCloud", kind: "media" });
+
+    expect(
+      detectUrlSource("https://cdn.example.com/live/master.m3u8?token=1"),
+    ).toEqual({ label: "HLS stream", kind: "hls" });
+
+    expect(
+      detectUrlSource("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"),
+    ).toEqual({ label: "Spotify (DRM protected)", kind: "drm_unsupported" });
+
+    expect(
+      detectUrlSource("https://releases.ubuntu.com/24.04/ubuntu.iso"),
+    ).toEqual({ label: "Direct link", kind: "direct" });
+
+    expect(detectUrlSource("not-a-url")).toBeNull();
+  });
+});
