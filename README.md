@@ -38,7 +38,7 @@ target\release\velocity-dm.exe
 4. Open **Options → Browser extension** inside VelocityDM, copy the pairing code (`VDM-XXXX-XXXX`), and enter it once in the extension popup.
 
 ### 3. Optional Media Binaries
-Place `yt-dlp.exe` and/or `ffmpeg.exe` on your system `PATH` (or in `%APPDATA%\com.velocitydm.app\bin\`) to enable YouTube/Bilibili extraction and automatic HLS → MP4 remuxing.
+Place `yt-dlp.exe` and/or `ffmpeg.exe` on your system `PATH` (or in `%APPDATA%\com.velocitydm.desktop\bin\`) to enable YouTube/Bilibili extraction and automatic HLS → MP4 remuxing.
 
 ## Development & Testing
 
