@@ -366,3 +366,119 @@ async fn test_permanent_403_fails_fast_and_preserves_meta() {
         ".vdmmeta must be preserved on 403 so user can Refresh Download Address (Relink)"
     );
 }
+
+#[tokio::test]
+async fn test_probe_falls_back_to_get_when_head_returns_403() {
+    let server = MockServer::start().await;
+    let transport = ReqwestTransport::new().unwrap();
+    let size = 1_048_576usize;
+
+    let remote = transport
+        .probe(&server.url(&format!("/get-only/{size}")), &BTreeMap::new())
+        .await
+        .expect("presigned GET-only URL returning 403 on HEAD must fall back to GET Range 0-0");
+
+    assert_eq!(remote.file_size, Some(size as u64));
+    assert!(remote.supports_range);
+}
+
+#[tokio::test]
+async fn test_range_capped_206_responses_complete_without_exhausting_retries() {
+    let server = MockServer::start().await;
+    let dir = tempdir().unwrap();
+    let size = 2 * 1024 * 1024; // 2 MiB -> 16 capped 128 KiB responses
+    let target =
+        resolve_and_reserve_path(dir.path(), "capped.bin", ConflictPolicy::AutoRename).unwrap();
+
+    let transport = Arc::new(ReqwestTransport::new().unwrap());
+    let pack = HttpPack::new(transport);
+    let (_tx, rx) = watch::channel(false);
+
+    let req = DownloadRequest {
+        url: server.url(&format!("/capped-range/{size}")),
+        target_path: target.clone(),
+        headers: BTreeMap::new(),
+        connections: 2,
+        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        cancel_rx: rx,
+        on_progress: Arc::new(|_| {}),
+    };
+
+    let res = pack.run_download(req).await.unwrap();
+    assert_eq!(res.total_bytes, size as u64);
+    assert_eq!(sha256_file(&target), sha256_of_pattern(size, 1));
+}
+
+#[tokio::test]
+async fn test_mid_download_etag_change_is_detected_not_corrupted() {
+    let server = MockServer::start().await;
+    let dir = tempdir().unwrap();
+    let size = 2 * 1024 * 1024;
+    let target =
+        resolve_and_reserve_path(dir.path(), "flipped.bin", ConflictPolicy::AutoRename).unwrap();
+
+    let transport = Arc::new(ReqwestTransport::new().unwrap());
+    let pack = HttpPack::new(transport);
+    let (_tx, rx) = watch::channel(false);
+
+    let req = DownloadRequest {
+        url: server.url(&format!("/flip-etag/{size}")),
+        target_path: target.clone(),
+        headers: BTreeMap::new(),
+        connections: 4,
+        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        cancel_rx: rx,
+        on_progress: Arc::new(|_| {}),
+    };
+
+    let res = pack.run_download(req).await;
+    assert!(
+        res.is_err(),
+        "mid-download ETag mismatch must fail instead of silently producing a corrupted hybrid file"
+    );
+}
+
+#[tokio::test]
+async fn test_out_of_bounds_resume_meta_resets_cleanly() {
+    let server = MockServer::start().await;
+    let dir = tempdir().unwrap();
+    let size = 1_048_576usize;
+    let target =
+        resolve_and_reserve_path(dir.path(), "badbounds.bin", ConflictPolicy::AutoRename).unwrap();
+    let meta_path = meta_path_for(&target);
+
+    // Seed an out-of-bounds segment (end >= total_size)
+    let bad_meta = ResumeMeta {
+        version: ResumeMeta::CURRENT_VERSION,
+        total_size: size as u64,
+        etag: Some(format!("\"v1-{size}\"")),
+        last_modified: None,
+        segments: vec![velocity_core::models::SegmentState {
+            index: 0,
+            start: 0,
+            current: 0,
+            end: (size + 5000) as u64,
+            status: velocity_core::models::SegmentStatus::Idle,
+            speed_bps: 0,
+        }],
+    };
+    bad_meta.save_atomic(&meta_path).unwrap();
+
+    let transport = Arc::new(ReqwestTransport::new().unwrap());
+    let pack = HttpPack::new(transport);
+    let (_tx, rx) = watch::channel(false);
+
+    let req = DownloadRequest {
+        url: server.url(&format!("/file/{size}")),
+        target_path: target.clone(),
+        headers: BTreeMap::new(),
+        connections: 4,
+        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        cancel_rx: rx,
+        on_progress: Arc::new(|_| {}),
+    };
+
+    let res = pack.run_download(req).await.unwrap();
+    assert_eq!(res.total_bytes, size as u64);
+    assert_eq!(sha256_file(&target), sha256_of_pattern(size, 1));
+}

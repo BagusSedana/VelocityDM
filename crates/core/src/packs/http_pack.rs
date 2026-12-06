@@ -288,13 +288,19 @@ impl HttpPack {
         let meta_path = meta_path_for(&req.target_path);
         ResumeMeta::remove_if_exists(&meta_path);
 
-        let mut resp = self
-            .transport
-            .open_stream(&remote.final_url, &req.headers, None)
-            .await?;
+        let mut cancel_rx = req.cancel_rx.clone();
+        let mut resp = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(CoreError::Cancelled);
+                }
+                return Err(CoreError::Cancelled);
+            }
+            res = self.transport.open_stream(&remote.final_url, &req.headers, None) => res?,
+        };
 
         let total_size = resp.content_length.or(remote.file_size);
-        let mut cancel_rx = req.cancel_rx.clone();
         let mut downloaded: u64 = 0;
         let mut meter = EmaSpeedMeter::new(0);
         let mut last_emit = Instant::now();
@@ -315,7 +321,19 @@ impl HttpPack {
                 break;
             };
             let chunk = chunk_res?;
-            req.speed_limiter.acquire(chunk.len()).await;
+
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err(CoreError::Cancelled);
+                    }
+                }
+                _ = req.speed_limiter.acquire(chunk.len()) => {}
+            }
+            if *cancel_rx.borrow() {
+                return Err(CoreError::Cancelled);
+            }
 
             let w = Arc::clone(&writer);
             let off = downloaded;
@@ -409,7 +427,17 @@ impl DownloadPack for HttpPack {
             return Err(CoreError::Cancelled);
         }
 
-        let remote = self.transport.probe(&req.url, &req.headers).await?;
+        let mut probe_cancel = req.cancel_rx.clone();
+        let remote = tokio::select! {
+            biased;
+            _ = probe_cancel.changed() => {
+                if *probe_cancel.borrow() {
+                    return Err(CoreError::Cancelled);
+                }
+                return Err(CoreError::Cancelled);
+            }
+            res = self.transport.probe(&req.url, &req.headers) => res?,
+        };
 
         let writer = Arc::new(PositionalFileWriter::open_existing(
             &req.target_path,
@@ -521,10 +549,21 @@ impl DownloadPack for HttpPack {
             let headers = req.headers.clone();
             let cancel_tx = internal_cancel_tx.clone();
             let cancel_rx = internal_cancel_rx.clone();
+            let expected_etag = remote.etag.clone();
+            let expected_lm = remote.last_modified.clone();
 
             worker_handles.push(tokio::spawn(async move {
                 run_worker_loop(
-                    transport, coord, writer, limiter, url, headers, total_size, cancel_tx,
+                    transport,
+                    coord,
+                    writer,
+                    limiter,
+                    url,
+                    headers,
+                    total_size,
+                    expected_etag,
+                    expected_lm,
+                    cancel_tx,
                     cancel_rx,
                 )
                 .await
@@ -624,16 +663,35 @@ fn load_valid_resume_segments(
     if meta.total_size != total_size || meta.segments.is_empty() {
         return None;
     }
-    if let (Some(rem_etag), Some(meta_etag)) = (&remote.etag, &meta.etag) {
-        if rem_etag != meta_etag {
+    // Reject mismatched or asymmetric ETag/Last-Modified validators
+    if remote.etag.is_some() || meta.etag.is_some() {
+        if remote.etag != meta.etag {
             return None;
         }
-    } else if let (Some(rem_lm), Some(meta_lm)) = (&remote.last_modified, &meta.last_modified) {
-        if rem_lm != meta_lm {
+    } else if (remote.last_modified.is_some() || meta.last_modified.is_some())
+        && remote.last_modified != meta.last_modified
+    {
+        return None;
+    }
+    // Validate segment bounds are strictly within [0, total_size)
+    for seg in &meta.segments {
+        if seg.start > seg.end
+            || seg.end >= total_size
+            || seg.current < seg.start
+            || seg.current > seg.end.saturating_add(1)
+        {
             return None;
         }
     }
     Some(meta.segments)
+}
+
+async fn sleep_or_cancel(dur: Duration, cancel_rx: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => *cancel_rx.borrow(),
+        _ = sleep(dur) => *cancel_rx.borrow(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -645,6 +703,8 @@ async fn run_worker_loop(
     url: String,
     headers: BTreeMap<String, String>,
     total_size: u64,
+    expected_etag: Option<String>,
+    expected_last_modified: Option<String>,
     cancel_tx: watch::Sender<bool>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(), CoreError> {
@@ -700,7 +760,17 @@ async fn run_worker_loop(
                         let _ = cancel_tx.send(true);
                         return Err(e);
                     }
-                    sleep(Duration::from_millis(250 * (1u64 << (retries - 1)))).await;
+                    if sleep_or_cancel(
+                        Duration::from_millis(250 * (1u64 << (retries - 1))),
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        seg.rollback_uncommitted();
+                        seg.set_status(SegmentStatus::Idle);
+                        seg.speed_bps.store(0, Ordering::Relaxed);
+                        return Err(CoreError::Cancelled);
+                    }
                     continue;
                 }
             };
@@ -723,7 +793,17 @@ async fn run_worker_loop(
                     let _ = cancel_tx.send(true);
                     return Err(CoreError::Http(format!("unexpected HTTP {}", resp.status)));
                 }
-                sleep(Duration::from_millis(250 * (1u64 << (retries - 1)))).await;
+                if sleep_or_cancel(
+                    Duration::from_millis(250 * (1u64 << (retries - 1))),
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    seg.rollback_uncommitted();
+                    seg.set_status(SegmentStatus::Idle);
+                    seg.speed_bps.store(0, Ordering::Relaxed);
+                    return Err(CoreError::Cancelled);
+                }
                 continue;
             }
             if let Some(cr) = resp.content_range.as_deref() {
@@ -734,9 +814,29 @@ async fn run_worker_loop(
                 }
             }
 
+            // Detect mid-download remote file modification via ETag / Last-Modified
+            let etag_changed = match (&expected_etag, &resp.etag) {
+                (Some(exp), Some(actual)) => exp != actual,
+                _ => false,
+            };
+            let lm_changed = expected_etag.is_none()
+                && match (&expected_last_modified, &resp.last_modified) {
+                    (Some(exp), Some(actual)) => exp != actual,
+                    _ => false,
+                };
+            if etag_changed || lm_changed {
+                seg.set_status(SegmentStatus::Failed);
+                seg.speed_bps.store(0, Ordering::Relaxed);
+                let _ = cancel_tx.send(true);
+                return Err(CoreError::Other(
+                    "Remote file changed mid-download (ETag/Last-Modified mismatch)".to_string(),
+                ));
+            }
+
             seg.set_status(SegmentStatus::Receiving);
             let mut seg_meter = EmaSpeedMeter::new(req_start);
             let mut stream_failed: Option<CoreError> = None;
+            let mut wrote_any_bytes = false;
 
             loop {
                 if seg.is_done() {
@@ -773,7 +873,17 @@ async fn run_worker_loop(
                     break;
                 };
 
-                limiter.acquire(to_write).await;
+                let cancelled_while_limiting = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => *cancel_rx.borrow(),
+                    _ = limiter.acquire(to_write) => *cancel_rx.borrow(),
+                };
+                if cancelled_while_limiting || *cancel_rx.borrow() {
+                    seg.rollback_uncommitted();
+                    seg.set_status(SegmentStatus::Idle);
+                    seg.speed_bps.store(0, Ordering::Relaxed);
+                    return Err(CoreError::Cancelled);
+                }
 
                 let w = Arc::clone(&writer);
                 let slice = chunk.slice(0..to_write);
@@ -790,6 +900,7 @@ async fn run_worker_loop(
                 }
 
                 seg.commit_write(to_write);
+                wrote_any_bytes = true;
                 let (spd, _) = seg_meter.sample(offset + to_write as u64, None);
                 seg.speed_bps.store(spd, Ordering::Relaxed);
 
@@ -804,8 +915,16 @@ async fn run_worker_loop(
                 break;
             }
 
-            // Stream ended prematurely or errored: retry from committed offset
             seg.rollback_uncommitted();
+
+            // Clean stream EOF after making forward progress (e.g. CDN range-capped 206):
+            // continue seamlessly from new committed offset without burning retries.
+            if stream_failed.is_none() && wrote_any_bytes {
+                retries = 0;
+                continue;
+            }
+
+            // Stream ended prematurely with no progress or errored: backoff and retry
             retries += 1;
             if retries > MAX_TRANSIENT_RETRIES {
                 seg.set_status(SegmentStatus::Failed);
@@ -815,7 +934,16 @@ async fn run_worker_loop(
                     CoreError::Http("stream closed before segment finished".to_string())
                 }));
             }
-            sleep(Duration::from_millis(250 * (1u64 << (retries - 1)))).await;
+            if sleep_or_cancel(
+                Duration::from_millis(250 * (1u64 << (retries - 1))),
+                &mut cancel_rx,
+            )
+            .await
+            {
+                seg.set_status(SegmentStatus::Idle);
+                seg.speed_bps.store(0, Ordering::Relaxed);
+                return Err(CoreError::Cancelled);
+            }
         }
     }
 

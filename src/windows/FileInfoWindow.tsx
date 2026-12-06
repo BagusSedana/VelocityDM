@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -27,11 +27,12 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
 
   const [url, setUrl] = useState(initialUrl ?? "");
   const [filename, setFilename] = useState("");
-  const [categoryId, setCategoryId] = useState("general");
+  const [categoryId, setCategoryId] = useState("");
   const [outputFolder, setOutputFolder] = useState("");
   const [recentFolders, setRecentFolders] = useState<string[]>([]);
   const [connections, setConnections] = useState(8);
   const [description, setDescription] = useState("");
+  const defaultsAppliedRef = useRef(false);
 
   const [probing, setProbing] = useState(false);
   const [probed, setProbed] = useState<RemoteFileDto | null>(null);
@@ -47,13 +48,12 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
   }, [init, listRecentFolders]);
 
   useEffect(() => {
-    if (settings) {
+    if (settings && !defaultsAppliedRef.current) {
+      defaultsAppliedRef.current = true;
       setConnections(settings.defaultConnections || 8);
-      if (!outputFolder) {
-        setOutputFolder(settings.defaultFolder);
-      }
+      setOutputFolder(settings.defaultFolder);
     }
-  }, [settings, outputFolder]);
+  }, [settings]);
 
   const runProbe = async (targetUrl: string) => {
     const clean = targetUrl.trim();
@@ -65,14 +65,18 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
       setProbed(info);
       setFilename(info.filename);
 
-      // Auto-select matching category by extension
+      // Auto-select matching category by extension (custom categories first, matching Rust core)
       const ext = info.filename.includes(".")
         ? info.filename.split(".").pop()?.toLowerCase() ?? ""
         : "";
       const matched =
-        categories.find((c) =>
-          c.extensions.some((x) => x.toLowerCase() === ext),
-        ) ?? categories.find((c) => c.id === "general");
+        categories.find(
+          (c) => !c.isBuiltin && c.extensions.some((x) => x.toLowerCase() === ext),
+        ) ??
+        categories.find(
+          (c) => c.isBuiltin && c.extensions.some((x) => x.toLowerCase() === ext),
+        ) ??
+        categories.find((c) => c.id === "general");
 
       if (matched) {
         setCategoryId(matched.id);
@@ -96,6 +100,10 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
 
   const handleCategoryChange = async (newCatId: string) => {
     setCategoryId(newCatId);
+    if (!newCatId) {
+      if (settings) setOutputFolder(settings.defaultFolder);
+      return;
+    }
     const resolved = await resolveCategoryFolder(newCatId).catch(() => "");
     if (resolved) setOutputFolder(resolved);
   };
@@ -124,7 +132,7 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
         url: clean,
         filename: filename.trim() || null,
         outputFolder: outputFolder.trim() || null,
-        categoryId,
+        categoryId: categoryId || null,
         connections,
         description: description.trim(),
         startImmediately,
@@ -205,6 +213,7 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
                 borderColor: "var(--border-strong)",
               }}
             >
+              <option value="">Auto (by file type)</option>
               {categories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}

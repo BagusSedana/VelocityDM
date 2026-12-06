@@ -47,6 +47,7 @@ interface EngineStore {
 }
 
 let unlistenEvents: UnlistenFn | null = null;
+let initInFlight: Promise<void> | null = null;
 
 function applyThemeClass(theme: "dark" | "light") {
   const root = document.documentElement;
@@ -70,84 +71,90 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
 
   init: async () => {
     if (get().initialized) return;
-    try {
-      const [tasks, categories, settings] = await Promise.all([
-        invoke<TaskDto[]>("list_tasks"),
-        invoke<CategoryDto[]>("list_categories"),
-        invoke<AppSettingsDto>("get_settings"),
-      ]);
+    if (initInFlight) return initInFlight;
+    initInFlight = (async () => {
+      try {
+        const [tasks, categories, settings] = await Promise.all([
+          invoke<TaskDto[]>("list_tasks"),
+          invoke<CategoryDto[]>("list_categories"),
+          invoke<AppSettingsDto>("get_settings"),
+        ]);
 
-      const resolvedTheme: "dark" | "light" =
-        settings.theme === "light" ? "light" : "dark";
-      applyThemeClass(resolvedTheme);
+        const resolvedTheme: "dark" | "light" =
+          settings.theme === "light" ? "light" : "dark";
+        applyThemeClass(resolvedTheme);
 
-      set({
-        tasks,
-        categories,
-        settings,
-        theme: resolvedTheme,
-        initialized: true,
-      });
-
-      if (!unlistenEvents) {
-        unlistenEvents = await listen<EngineEventDto>("engine-event", (event) => {
-          const payload = event.payload;
-          set((state) => {
-            switch (payload.type) {
-              case "taskAdded":
-                return {
-                  tasks: [
-                    payload.task,
-                    ...state.tasks.filter((t) => t.id !== payload.task.id),
-                  ],
-                };
-              case "taskUpdated":
-              case "taskCompleted":
-                return {
-                  tasks: state.tasks.map((t) =>
-                    t.id === payload.task.id ? payload.task : t,
-                  ),
-                };
-              case "taskFailed":
-                return {
-                  tasks: state.tasks.map((t) =>
-                    t.id === payload.task.id ? payload.task : t,
-                  ),
-                };
-              case "taskProgress":
-                return {
-                  tasks: state.tasks.map((t) =>
-                    t.id === payload.taskId
-                      ? {
-                          ...t,
-                          status: payload.status,
-                          downloadedBytes: payload.downloadedBytes,
-                          totalSize: payload.totalSize ?? t.totalSize,
-                          speedBps: payload.speedBps,
-                          etaSeconds: payload.etaSeconds,
-                          segments: payload.segments,
-                        }
-                      : t,
-                  ),
-                };
-              case "taskRemoved":
-                return {
-                  tasks: state.tasks.filter((t) => t.id !== payload.taskId),
-                  selectedTaskIds: state.selectedTaskIds.filter(
-                    (id) => id !== payload.taskId,
-                  ),
-                };
-              case "categoriesUpdated":
-                return { categories: payload.categories };
-              default:
-                return state;
-            }
-          });
+        set({
+          tasks,
+          categories,
+          settings,
+          theme: resolvedTheme,
+          initialized: true,
         });
+
+        if (!unlistenEvents) {
+          unlistenEvents = await listen<EngineEventDto>("engine-event", (event) => {
+            const payload = event.payload;
+            set((state) => {
+              switch (payload.type) {
+                case "taskAdded":
+                  return {
+                    tasks: [
+                      payload.task,
+                      ...state.tasks.filter((t) => t.id !== payload.task.id),
+                    ],
+                  };
+                case "taskUpdated":
+                case "taskCompleted":
+                  return {
+                    tasks: state.tasks.map((t) =>
+                      t.id === payload.task.id ? payload.task : t,
+                    ),
+                  };
+                case "taskFailed":
+                  return {
+                    tasks: state.tasks.map((t) =>
+                      t.id === payload.task.id ? payload.task : t,
+                    ),
+                  };
+                case "taskProgress":
+                  return {
+                    tasks: state.tasks.map((t) =>
+                      t.id === payload.taskId
+                        ? {
+                            ...t,
+                            status: payload.status,
+                            downloadedBytes: payload.downloadedBytes,
+                            totalSize: payload.totalSize ?? t.totalSize,
+                            speedBps: payload.speedBps,
+                            etaSeconds: payload.etaSeconds,
+                            segments: payload.segments,
+                          }
+                        : t,
+                    ),
+                  };
+                case "taskRemoved":
+                  return {
+                    tasks: state.tasks.filter((t) => t.id !== payload.taskId),
+                    selectedTaskIds: state.selectedTaskIds.filter(
+                      (id) => id !== payload.taskId,
+                    ),
+                  };
+                case "categoriesUpdated":
+                  return { categories: payload.categories };
+                default:
+                  return state;
+              }
+            });
+          });
+        }
+      } catch (err) {
+        set({ errorBanner: String(err), initialized: true });
+      } finally {
+        initInFlight = null;
       }
-    } catch (err) {
-      set({ errorBanner: String(err), initialized: true });
-    }
+    })();
+    return initInFlight;
   },
 
   setActiveFilter: (activeFilter) => set({ activeFilter }),
@@ -202,11 +209,23 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
     }
   },
 
-  verifyChecksum: (id, algorithm) =>
-    invoke<string>("verify_checksum", { id, algorithm }),
+  verifyChecksum: async (id, algorithm) => {
+    try {
+      return await invoke<string>("verify_checksum", { id, algorithm });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+      throw err;
+    }
+  },
 
-  relinkTask: (id, newUrl) =>
-    invoke<TaskDto>("relink_task", { id, newUrl, headers: {} }),
+  relinkTask: async (id, newUrl) => {
+    try {
+      return await invoke<TaskDto>("relink_task", { id, newUrl, headers: {} });
+    } catch (err) {
+      set({ errorBanner: String(err) });
+      throw err;
+    }
+  },
 
   openFile: async (id) => {
     try {

@@ -18,14 +18,14 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, watch, Notify};
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(200);
 
 struct RunningHandle {
     cancel_tx: watch::Sender<bool>,
-    done: Arc<Notify>,
+    done_rx: watch::Receiver<bool>,
 }
 
 pub struct TaskService {
@@ -194,8 +194,8 @@ impl TaskService {
     pub async fn start_task(self: &Arc<Self>, id: &str) -> Result<(), CoreError> {
         let settings = self.store.get_settings()?;
 
-        let (task, should_queue) = {
-            let running = self.running.lock().expect("running lock poisoned");
+        let launch_info = {
+            let mut running = self.running.lock().expect("running lock poisoned");
             if running.contains_key(id) {
                 return Ok(());
             }
@@ -212,26 +212,34 @@ impl TaskService {
                 t.error_message = None;
                 t.updated_at = Utc::now().timestamp();
                 self.store.update_task(t)?;
-                (t.clone(), true)
+                (t.clone(), None)
             } else {
                 t.status = TaskStatus::Running;
                 t.error_message = None;
                 t.updated_at = Utc::now().timestamp();
                 self.store.update_task(t)?;
-                (t.clone(), false)
+                // Reserve running slot atomically BEFORE dropping self.running lock!
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let (done_tx, done_rx) = watch::channel(false);
+                running.insert(t.id.clone(), RunningHandle { cancel_tx, done_rx });
+                (t.clone(), Some((cancel_rx, done_tx)))
             }
         };
 
+        let (task, channels) = launch_info;
         let _ = self.events.send(EngineEvent::TaskUpdated { task: task.clone() });
-        if should_queue {
-            return Ok(());
+        if let Some((cancel_rx, done_tx)) = channels {
+            self.spawn_worker(task, cancel_rx, done_tx);
         }
-
-        self.spawn_worker(task);
         Ok(())
     }
 
-    fn spawn_worker(self: &Arc<Self>, task: Task) {
+    fn spawn_worker(
+        self: &Arc<Self>,
+        task: Task,
+        cancel_rx: watch::Receiver<bool>,
+        done_tx: watch::Sender<bool>,
+    ) {
         let pack = match self
             .packs
             .get_by_id(&task.pack_id)
@@ -239,24 +247,15 @@ impl TaskService {
         {
             Some(p) => p,
             None => {
+                {
+                    let mut running = self.running.lock().expect("running lock poisoned");
+                    running.remove(&task.id);
+                }
                 self.mark_failed(&task.id, "No matching download pack".to_string());
+                let _ = done_tx.send(true);
                 return;
             }
         };
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let done = Arc::new(Notify::new());
-
-        {
-            let mut running = self.running.lock().expect("running lock poisoned");
-            running.insert(
-                task.id.clone(),
-                RunningHandle {
-                    cancel_tx,
-                    done: Arc::clone(&done),
-                },
-            );
-        }
 
         let svc = Arc::clone(self);
         let task_id = task.id.clone();
@@ -361,6 +360,11 @@ impl TaskService {
                                     .map(|s| s.downloaded_bytes())
                                     .sum();
                                 t.segments = meta.segments;
+                            } else {
+                                // Non-resumable single stream (no .vdmmeta): clear stale progress
+                                t.downloaded_bytes = 0;
+                                t.segments.clear();
+                                t.supports_range = false;
                             }
                             t.status = TaskStatus::Paused;
                             t.speed_bps = 0;
@@ -385,7 +389,7 @@ impl TaskService {
                 let mut running = svc.running.lock().expect("running lock poisoned");
                 running.remove(&task_id);
             }
-            done.notify_waiters();
+            let _ = done_tx.send(true);
 
             svc.promote_waiting_tasks();
         });
@@ -421,8 +425,8 @@ impl TaskService {
             .map(|s| s.max_concurrent_downloads.max(1))
             .unwrap_or(3);
 
-        let to_start: Vec<Task> = {
-            let running = self.running.lock().expect("running lock poisoned");
+        let to_start: Vec<(Task, watch::Receiver<bool>, watch::Sender<bool>)> = {
+            let mut running = self.running.lock().expect("running lock poisoned");
             let available = max_concurrent.saturating_sub(running.len());
             if available == 0 {
                 return;
@@ -441,15 +445,18 @@ impl TaskService {
                     t.status = TaskStatus::Running;
                     t.updated_at = Utc::now().timestamp();
                     let _ = self.store.update_task(t);
-                    out.push(t.clone());
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    let (done_tx, done_rx) = watch::channel(false);
+                    running.insert(t.id.clone(), RunningHandle { cancel_tx, done_rx });
+                    out.push((t.clone(), cancel_rx, done_tx));
                 }
             }
             out
         };
 
-        for task in to_start {
+        for (task, cancel_rx, done_tx) in to_start {
             let _ = self.events.send(EngineEvent::TaskUpdated { task: task.clone() });
-            self.spawn_worker(task);
+            self.spawn_worker(task, cancel_rx, done_tx);
         }
     }
 
@@ -458,13 +465,13 @@ impl TaskService {
             let running = self.running.lock().expect("running lock poisoned");
             running
                 .get(id)
-                .map(|h| (h.cancel_tx.clone(), Arc::clone(&h.done)))
+                .map(|h| (h.cancel_tx.clone(), h.done_rx.clone()))
         };
 
-        if let Some((cancel_tx, done)) = handle_pair {
-            let notified = done.notified();
+        if let Some((cancel_tx, mut done_rx)) = handle_pair {
             let _ = cancel_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+            // watch::Receiver::wait_for never misses prior signals, eliminating missed-Notify races
+            let _ = done_rx.wait_for(|&finished| finished).await;
             return Ok(());
         }
 

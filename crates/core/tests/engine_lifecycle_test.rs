@@ -284,3 +284,148 @@ async fn test_remove_task_with_delete_files_removes_target_and_meta() {
     assert!(!meta.exists(), ".vdmmeta must be deleted");
     assert!(engine.list_tasks().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn test_pause_cancels_slow_probe_immediately_without_writes() {
+    let server = MockServer::start().await;
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+
+    let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
+    let task = engine
+        .add_task(AddTaskOptions {
+            url: server.url("/slow-probe/1048576"),
+            referer_url: None,
+            filename: Some("slow_probe.bin".to_string()),
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            connections: Some(4),
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: false,
+            probed: Some(velocity_core::models::RemoteFile {
+                url: server.url("/slow-probe/1048576"),
+                final_url: server.url("/slow-probe/1048576"),
+                filename: "slow_probe.bin".to_string(),
+                file_size: Some(1_048_576),
+                supports_range: true,
+                etag: None,
+                last_modified: None,
+                content_type: None,
+            }),
+        })
+        .await
+        .unwrap();
+
+    engine.start_task(&task.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let started_pause = std::time::Instant::now();
+    engine.pause_task(&task.id).await.unwrap();
+    let pause_elapsed = started_pause.elapsed();
+
+    assert!(
+        pause_elapsed < Duration::from_millis(1200),
+        "pause during 4s probe must cancel immediately, took {:?}",
+        pause_elapsed
+    );
+
+    let paused = engine.get_task(&task.id).unwrap().unwrap();
+    assert_eq!(paused.status, TaskStatus::Paused);
+}
+
+#[tokio::test]
+async fn test_concurrent_start_task_does_not_spawn_duplicates_or_exceed_limit() {
+    let server = MockServer::start().await;
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+
+    let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
+    let mut settings = engine.get_settings().unwrap();
+    settings.max_concurrent_downloads = 1;
+    engine.save_settings(settings).unwrap();
+
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let t = engine
+            .add_task(AddTaskOptions {
+                url: server.url("/slow-first/2097152"),
+                referer_url: None,
+                filename: Some(format!("cap_{i}.bin")),
+                output_folder: Some(out_dir.path().to_path_buf()),
+                category_id: None,
+                connections: Some(2),
+                headers: BTreeMap::new(),
+                description: String::new(),
+                conflict_policy: None,
+                start_immediately: false,
+                probed: None,
+            })
+            .await
+            .unwrap();
+        ids.push(t.id);
+    }
+
+    // Fire 3 concurrent start_task calls simultaneously
+    let (r0, r1, r2) = tokio::join!(
+        engine.start_task(&ids[0]),
+        engine.start_task(&ids[1]),
+        engine.start_task(&ids[2]),
+    );
+    r0.unwrap();
+    r1.unwrap();
+    r2.unwrap();
+
+    let running_count = engine
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.status == TaskStatus::Running)
+        .count();
+    assert_eq!(
+        running_count, 1,
+        "max_concurrent_downloads=1 must never be exceeded under concurrent start_task calls"
+    );
+
+    engine.pause_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_pause_on_non_range_stream_resets_stale_progress() {
+    let server = MockServer::start().await;
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+
+    let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
+    let task = engine
+        .add_task(AddTaskOptions {
+            url: server.url("/slow-no-range/2097152"),
+            referer_url: None,
+            filename: Some("stream_only.bin".to_string()),
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            connections: Some(4),
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: true,
+            probed: None,
+        })
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    engine.pause_task(&task.id).await.unwrap();
+
+    let paused = engine.get_task(&task.id).unwrap().unwrap();
+    assert_eq!(paused.status, TaskStatus::Paused);
+    assert_eq!(
+        paused.downloaded_bytes, 0,
+        "non-resumable single stream without .vdmmeta must reset downloaded_bytes to 0 on pause"
+    );
+    assert!(
+        paused.segments.is_empty(),
+        "non-resumable stream must clear stale segments on pause"
+    );
+}

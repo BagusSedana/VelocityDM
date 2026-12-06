@@ -200,7 +200,7 @@ impl HttpTransport for ReqwestTransport {
         let _ = Url::parse(url).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
         let req_headers = Self::build_headers(headers, None)?;
 
-        // Try HEAD first
+        // Try HEAD first; fall back to GET Range: 0-0 on 400/403/405/501 (e.g. GET-only presigned URLs)
         if let Ok(resp) = self
             .client
             .head(url)
@@ -209,7 +209,7 @@ impl HttpTransport for ReqwestTransport {
             .await
         {
             let status = resp.status().as_u16();
-            if status != 405 && status != 501 {
+            if !matches!(status, 400 | 403 | 405 | 501) {
                 if is_permanent_http_status(status) {
                     return Err(CoreError::PermanentHttp(status));
                 }

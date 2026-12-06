@@ -39,7 +39,12 @@ impl MockServer {
             .route("/alt/{size}", any(serve_range_file))
             .route("/mutable/{size}", any(serve_mutable_file))
             .route("/slow-first/{size}", any(serve_slow_first_segment))
+            .route("/slow-probe/{size}", any(serve_slow_probe))
+            .route("/get-only/{size}", any(serve_get_only))
+            .route("/capped-range/{size}", any(serve_capped_range))
+            .route("/flip-etag/{size}", any(serve_flip_etag))
             .route("/no-range/{size}", any(serve_no_range_file))
+            .route("/slow-no-range/{size}", any(serve_slow_no_range_file))
             .route("/chunked/{size}", any(serve_chunked_file))
             .route("/status/{code}", any(serve_status))
             .route("/disposition", any(serve_disposition))
@@ -258,4 +263,120 @@ async fn serve_disposition(method: Method) -> Response {
         return builder.body(Body::empty()).unwrap();
     }
     builder.body(Body::from(data)).unwrap()
+}
+
+async fn serve_slow_probe(
+    method: Method,
+    AxumPath(size): AxumPath<usize>,
+    headers: HeaderMap,
+) -> Response {
+    sleep(Duration::from_secs(4)).await;
+    serve_bytes_with_range(method, size, 1, &format!("\"slowp-{size}\""), headers, false).await
+}
+
+async fn serve_get_only(
+    method: Method,
+    AxumPath(size): AxumPath<usize>,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::from("HEAD forbidden on presigned URL"))
+            .unwrap();
+    }
+    serve_bytes_with_range(method, size, 1, &format!("\"getonly-{size}\""), headers, false).await
+}
+
+async fn serve_capped_range(
+    method: Method,
+    AxumPath(size): AxumPath<usize>,
+    headers: HeaderMap,
+) -> Response {
+    let etag = format!("\"capped-{size}\"");
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, size.to_string())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, &etag)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let data = generate_pattern(size, 1);
+    if let Some((start, req_end)) = parse_range_header(&headers, size) {
+        // Server caps every 206 response to at most 128 KiB
+        let cap = 128 * 1024usize;
+        let end = req_end.min(start + cap - 1).min(size - 1);
+        let slice = data[start..=end].to_vec();
+        return Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_LENGTH, slice.len().to_string())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, &etag)
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))
+            .body(Body::from(slice))
+            .unwrap();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, size.to_string())
+        .body(Body::from(data))
+        .unwrap()
+}
+
+async fn serve_flip_etag(
+    method: Method,
+    AxumPath(size): AxumPath<usize>,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, size.to_string())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, format!("\"v1-{size}\""))
+            .body(Body::empty())
+            .unwrap();
+    }
+    // Any range starting past byte 0 returns a different version/ETag!
+    if let Some((start, _)) = parse_range_header(&headers, size) {
+        if start > 0 {
+            return serve_bytes_with_range(
+                method,
+                size,
+                2,
+                &format!("\"v2-{size}\""),
+                headers,
+                false,
+            )
+            .await;
+        }
+    }
+    serve_bytes_with_range(method, size, 1, &format!("\"v1-{size}\""), headers, false).await
+}
+
+async fn serve_slow_no_range_file(method: Method, AxumPath(size): AxumPath<usize>) -> Response {
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, size.to_string())
+            .body(Body::empty())
+            .unwrap();
+    }
+    let data = generate_pattern(size, 1);
+    let chunks: Vec<Bytes> = data
+        .chunks(32 * 1024)
+        .map(|c| Bytes::copy_from_slice(c))
+        .collect();
+    let s = stream::unfold(chunks.into_iter(), |mut iter| async move {
+        let next = iter.next()?;
+        sleep(Duration::from_millis(30)).await;
+        Some((Ok::<Bytes, std::io::Error>(next), iter))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, size.to_string())
+        .body(Body::from_stream(s))
+        .unwrap()
 }
