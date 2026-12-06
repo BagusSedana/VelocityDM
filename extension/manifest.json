@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "VelocityDM — Integration & Media Sniffer",
+  "version": "0.1.0",
+  "description": "Intercept browser downloads with full session cookies and sniff page videos/HLS streams directly into VelocityDM.",
+  "icons": {
+    "32": "icons/32x32.png",
+    "128": "icons/128x128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "VelocityDM"
+  },
+  "permissions": [
+    "downloads",
+    "cookies",
+    "webRequest",
+    "storage",
+    "tabs",
+    "contextMenus",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "service-worker.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["video-overlay.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}

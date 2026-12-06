@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VelocityDM</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="header">
+        <div class="brand">
+          <span class="dot" id="status-dot"></span>
+          <span class="title">VelocityDM</span>
+        </div>
+        <span class="status-text" id="status-text">Checking...</span>
+      </header>
+
+      <section id="pair-section" class="card hidden">
+        <div class="label">Pair with desktop app</div>
+        <p class="hint">Copy the pairing code from VelocityDM Settings to authorize this browser.</p>
+        <div class="row">
+          <input id="pair-input" type="text" placeholder="VDM-XXXX" />
+          <button id="pair-btn" class="primary">Pair</button>
+        </div>
+        <div id="pair-error" class="error hidden"></div>
+      </section>
+
+      <section class="card">
+        <label class="toggle">
+          <input id="toggle-intercept" type="checkbox" />
+          <span>Intercept browser downloads</span>
+        </label>
+        <label class="toggle">
+          <input id="toggle-overlay" type="checkbox" />
+          <span>Show "Download video" overlay</span>
+        </label>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <span class="label">Detected media on this tab</span>
+          <span id="media-count" class="badge">0</span>
+        </div>
+        <div id="media-list" class="list"></div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <span class="label">Active downloads</span>
+          <span id="task-count" class="badge">0</span>
+        </div>
+        <div id="task-list" class="list"></div>
+      </section>
+    </div>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
