@@ -108,10 +108,36 @@ pub fn extract_filename(content_disposition: Option<&str>, final_url: &str) -> S
     "download".to_string()
 }
 
+fn split_header_params(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= raw.len() {
+        parts.push(&raw[start..]);
+    }
+    parts
+}
+
 fn parse_content_disposition_filename(cd: &str) -> Option<String> {
     let mut fallback: Option<String> = None;
 
-    for part in cd.split(';').skip(1) {
+    for part in split_header_params(cd).into_iter().skip(1) {
         let trimmed = part.trim();
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;

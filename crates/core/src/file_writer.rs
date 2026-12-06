@@ -39,24 +39,15 @@ pub fn sanitize_filename(raw: &str) -> String {
         return "download".to_string();
     }
 
-    // Prefix reserved Windows device names (e.g. CON, CON.txt, nul)
-    let stem_upper = cleaned
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if RESERVED_WINDOWS_NAMES.contains(&stem_upper.as_str()) {
-        cleaned.insert(0, '_');
-    }
-
-    // Cap overly long filenames while preserving extension
+    // Cap overly long filenames (and overly long extensions) BEFORE reserved-name check
     if cleaned.chars().count() > 200 {
         let path = Path::new(&cleaned);
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{e}"))
-            .unwrap_or_default();
+        let raw_ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let ext = if raw_ext.is_empty() || raw_ext.chars().count() > 24 {
+            String::new()
+        } else {
+            format!(".{raw_ext}")
+        };
         let max_stem = 200usize.saturating_sub(ext.chars().count()).max(1);
         let stem: String = path
             .file_stem()
@@ -66,6 +57,16 @@ pub fn sanitize_filename(raw: &str) -> String {
             .take(max_stem)
             .collect();
         cleaned = format!("{stem}{ext}");
+    }
+
+    // Prefix reserved Windows device names (e.g. CON, CON.txt, nul)
+    let stem_upper = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if RESERVED_WINDOWS_NAMES.contains(&stem_upper.as_str()) {
+        cleaned.insert(0, '_');
     }
 
     cleaned
@@ -169,14 +170,22 @@ impl ResumeMeta {
             file.sync_all()?;
         }
 
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            // On Windows, if rename fails due to existing target edge-case, remove then rename.
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                std::fs::rename(&tmp_path, path)?;
-            } else {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(CoreError::Io(err));
+        // Retry atomic rename briefly on transient Windows AV locks before unlinking target
+        for attempt in 0..3 {
+            match std::fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(_) if attempt < 2 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(err) => {
+                    if path.exists() {
+                        let _ = std::fs::remove_file(path);
+                        std::fs::rename(&tmp_path, path)?;
+                        return Ok(());
+                    }
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(CoreError::Io(err));
+                }
             }
         }
         Ok(())

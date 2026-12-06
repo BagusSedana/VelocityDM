@@ -12,8 +12,15 @@ use velocity_core::file_writer::{meta_path_for, resolve_and_reserve_path, Resume
 use velocity_core::models::ConflictPolicy;
 use velocity_core::packs::http_pack::HttpPack;
 use velocity_core::packs::{DownloadPack, DownloadRequest, ProgressReport};
-use velocity_core::speed_limiter::TokenBucketLimiter;
+use velocity_core::speed_limiter::{CompositeLimiter, TokenBucketLimiter};
 use velocity_core::transport::{HttpTransport, ReqwestTransport};
+
+fn unlimited() -> Arc<CompositeLimiter> {
+    Arc::new(CompositeLimiter::new(
+        Arc::new(TokenBucketLimiter::new(0)),
+        Arc::new(TokenBucketLimiter::new(0)),
+    ))
+}
 
 fn sha256_file(path: &std::path::Path) -> String {
     let bytes = std::fs::read(path).unwrap();
@@ -51,7 +58,7 @@ async fn test_multi_segment_zero_merge_sha256() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 8,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx,
         on_progress: Arc::new(|_p: ProgressReport| {}),
     };
@@ -82,7 +89,7 @@ async fn test_dynamic_work_stealing_beats_slow_worker() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 4,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx,
         on_progress: Arc::new(move |p: ProgressReport| {
             max_segments_cb.fetch_max(p.segments.len(), Ordering::SeqCst);
@@ -119,7 +126,7 @@ async fn test_pause_and_resume_preserves_progress_and_sha256() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 4,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx,
         on_progress: Arc::new(move |p: ProgressReport| {
             if p.downloaded_bytes >= 512 * 1024 {
@@ -149,7 +156,7 @@ async fn test_pause_and_resume_preserves_progress_and_sha256() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 4,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx: cancel_rx2,
         on_progress: Arc::new(move |p: ProgressReport| {
             let mut guard = first_seen_cb.lock().unwrap();
@@ -186,7 +193,7 @@ async fn test_fallback_when_server_ignores_range_header() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 8,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx: rx,
         on_progress: Arc::new(|_| {}),
     };
@@ -213,7 +220,7 @@ async fn test_unknown_content_length_stream() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 8,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx: rx,
         on_progress: Arc::new(|_| {}),
     };
@@ -243,7 +250,7 @@ async fn test_tiny_and_empty_files_complete_cleanly() {
             target_path: target.clone(),
             headers: BTreeMap::new(),
             connections: 8,
-            speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+            speed_limiter: unlimited(),
             cancel_rx: rx,
             on_progress: Arc::new(|_| {}),
         };
@@ -301,7 +308,7 @@ async fn test_resume_detects_remote_etag_or_size_change() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 4,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx: rx,
         on_progress: Arc::new(|_| {}),
     };
@@ -350,7 +357,7 @@ async fn test_permanent_403_fails_fast_and_preserves_meta() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 4,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx: rx,
         on_progress: Arc::new(|_| {}),
     };
@@ -399,7 +406,7 @@ async fn test_range_capped_206_responses_complete_without_exhausting_retries() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 2,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx: rx,
         on_progress: Arc::new(|_| {}),
     };
@@ -426,7 +433,7 @@ async fn test_mid_download_etag_change_is_detected_not_corrupted() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 4,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx: rx,
         on_progress: Arc::new(|_| {}),
     };
@@ -473,7 +480,7 @@ async fn test_out_of_bounds_resume_meta_resets_cleanly() {
         target_path: target.clone(),
         headers: BTreeMap::new(),
         connections: 4,
-        speed_limiter: Arc::new(TokenBucketLimiter::new(0)),
+        speed_limiter: unlimited(),
         cancel_rx: rx,
         on_progress: Arc::new(|_| {}),
     };

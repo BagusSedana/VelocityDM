@@ -1,4 +1,6 @@
-use crate::models::{Category, SegmentState, Task, TaskId, TaskStatus};
+use crate::models::{
+    Category, DownloadQueue, PostQueueAction, SegmentState, Task, TaskId, TaskStatus,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,4 +34,19 @@ pub enum EngineEvent {
 
     #[serde(rename_all = "camelCase")]
     CategoriesUpdated { categories: Vec<Category> },
+
+    #[serde(rename_all = "camelCase")]
+    QueuesUpdated { queues: Vec<DownloadQueue> },
+
+    #[serde(rename_all = "camelCase")]
+    BridgeStatusChanged {
+        listening_port: Option<u16>,
+        connected_clients: usize,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PostQueueActionTriggered {
+        queue_id: String,
+        action: PostQueueAction,
+    },
 }

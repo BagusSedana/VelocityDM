@@ -1,25 +1,33 @@
 use crate::error::CoreError;
 use crate::events::EngineEvent;
 use crate::models::{
-    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, RemoteFile, Task,
+    AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, DownloadQueue, RemoteFile, Task,
 };
+use crate::packs::hls_pack::HlsPack;
 use crate::packs::http_pack::HttpPack;
+use crate::packs::ytdlp_pack::YtDlpPack;
+use crate::services::bridge_service::{BrowserBridgeService, CANDIDATE_BRIDGE_PORTS};
 use crate::services::category_service::CategoryService;
 use crate::services::pack_registry::PackRegistry;
+use crate::services::queue_service::QueueService;
 use crate::services::task_service::TaskService;
 use crate::speed_limiter::TokenBucketLimiter;
 use crate::storage::StateStore;
 use crate::transport::ReqwestTransport;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::sync::broadcast;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, watch};
 
 pub struct Engine {
     store: Arc<StateStore>,
     categories: Arc<CategoryService>,
     task_service: Arc<TaskService>,
+    queue_service: Arc<QueueService>,
     events_tx: broadcast::Sender<EngineEvent>,
+    scheduler_stop_tx: watch::Sender<bool>,
+    bridge: Mutex<Option<Arc<BrowserBridgeService>>>,
+    bridge_status: Mutex<(Option<u16>, usize)>,
 }
 
 impl Engine {
@@ -34,7 +42,12 @@ impl Engine {
 
         let transport = Arc::new(ReqwestTransport::new()?);
         let mut registry = PackRegistry::new();
-        registry.register(Arc::new(HttpPack::new(transport)));
+        registry.register(Arc::new(HttpPack::new(Arc::clone(&transport) as _)));
+        registry.register(Arc::new(HlsPack::new(
+            transport,
+            Some(data_dir.clone()),
+        )));
+        registry.register(Arc::new(YtDlpPack::new(Some(data_dir))));
         let packs = Arc::new(registry);
 
         let (events_tx, _) = broadcast::channel(512);
@@ -45,13 +58,56 @@ impl Engine {
             events_tx.clone(),
             global_limiter,
         )?;
+        let queue_service = QueueService::new(
+            Arc::clone(&store),
+            Arc::clone(&task_service),
+            events_tx.clone(),
+        )?;
+
+        let (scheduler_stop_tx, scheduler_stop_rx) = watch::channel(false);
+        // Spawn queue/scheduler background observer when a Tokio runtime is active
+        if tokio::runtime::Handle::try_current().is_ok() {
+            queue_service.spawn_scheduler(scheduler_stop_rx);
+        }
 
         Ok(Arc::new(Self {
             store,
             categories,
             task_service,
+            queue_service,
             events_tx,
+            scheduler_stop_tx,
+            bridge: Mutex::new(None),
+            bridge_status: Mutex::new((None, 0)),
         }))
+    }
+
+    pub async fn start_background_services(self: &Arc<Self>) {
+        // Ensure scheduler is running if Engine::open was called outside Tokio runtime
+        let settings = self.get_settings().unwrap_or_default();
+        if settings.browser_bridge_enabled {
+            let has_bridge = self.bridge.lock().expect("bridge lock").is_some();
+            if !has_bridge {
+                if let Ok(b) =
+                    BrowserBridgeService::start(Arc::clone(self), CANDIDATE_BRIDGE_PORTS).await
+                {
+                    *self.bridge.lock().expect("bridge lock") = Some(b);
+                }
+            }
+        }
+    }
+
+    pub fn emit_bridge_status(&self, listening_port: Option<u16>, connected_clients: usize) {
+        *self.bridge_status.lock().expect("bridge status lock") =
+            (listening_port, connected_clients);
+        let _ = self.events_tx.send(EngineEvent::BridgeStatusChanged {
+            listening_port,
+            connected_clients,
+        });
+    }
+
+    pub fn get_bridge_status(&self) -> (Option<u16>, usize) {
+        *self.bridge_status.lock().expect("bridge status lock")
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -86,6 +142,18 @@ impl Engine {
         self.task_service.remove_task(id, delete_files).await
     }
 
+    pub fn set_task_speed_limit(&self, id: &str, limit_bps: u64) -> Result<Task, CoreError> {
+        self.task_service.set_task_speed_limit(id, limit_bps)
+    }
+
+    pub fn set_global_speed_limit(&self, limit_bps: u64) -> Result<(), CoreError> {
+        self.task_service.set_global_speed_limit(limit_bps)
+    }
+
+    pub fn set_task_queue(&self, id: &str, queue_id: Option<String>) -> Result<Task, CoreError> {
+        self.task_service.set_task_queue(id, queue_id)
+    }
+
     pub async fn verify_checksum(
         &self,
         id: &str,
@@ -117,6 +185,36 @@ impl Engine {
         self.categories.list_categories()
     }
 
+    pub fn upsert_category(&self, category: Category) -> Result<(), CoreError> {
+        self.categories.upsert_category(&category)?;
+        if let Ok(cats) = self.categories.list_categories() {
+            let _ = self
+                .events_tx
+                .send(EngineEvent::CategoriesUpdated { categories: cats });
+        }
+        Ok(())
+    }
+
+    pub fn list_queues(&self) -> Result<Vec<DownloadQueue>, CoreError> {
+        self.queue_service.list_queues()
+    }
+
+    pub fn upsert_queue(&self, queue: DownloadQueue) -> Result<(), CoreError> {
+        self.queue_service.upsert_queue(queue)
+    }
+
+    pub fn delete_queue(&self, id: &str) -> Result<(), CoreError> {
+        self.queue_service.delete_queue(id)
+    }
+
+    pub async fn start_queue(&self, queue_id: &str) -> Result<(), CoreError> {
+        self.queue_service.start_queue(queue_id).await
+    }
+
+    pub async fn stop_queue(&self, queue_id: &str) -> Result<(), CoreError> {
+        self.queue_service.stop_queue(queue_id).await
+    }
+
     pub fn resolve_category_folder(&self, category_id: &str) -> Result<PathBuf, CoreError> {
         let settings = self.store.get_settings()?;
         let cat = self
@@ -141,6 +239,10 @@ impl Engine {
     }
 
     pub async fn shutdown(&self) {
+        let _ = self.scheduler_stop_tx.send(true);
+        if let Some(b) = self.bridge.lock().expect("bridge lock").take() {
+            b.stop();
+        }
         let _ = self.task_service.pause_all().await;
     }
 }

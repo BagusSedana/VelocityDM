@@ -27,11 +27,13 @@ fn test_sqlite_wal_mode_and_task_roundtrip() {
         filename: "ubuntu.iso".to_string(),
         output_folder: PathBuf::from(r"D:\Downloads\Programs"),
         category_id: "programs".to_string(),
+        queue_id: None,
         pack_id: "http".to_string(),
         status: TaskStatus::Paused,
         total_size: Some(5_700_000_000),
         downloaded_bytes: 1_234_567,
         speed_bps: 0,
+        speed_limit_bps: 0,
         eta_seconds: None,
         supports_range: true,
         connections: 16,
@@ -78,6 +80,7 @@ fn test_sqlite_wal_mode_and_task_roundtrip() {
         conflict_policy: ConflictPolicy::AutoRename,
         speed_limit_bps: 5_000_000,
         theme: "dark".to_string(),
+        ..AppSettings::default()
     };
     reopened.save_settings(&settings).unwrap();
     let loaded_settings = reopened.get_settings().unwrap();

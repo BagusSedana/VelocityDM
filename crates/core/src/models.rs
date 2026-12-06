@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use uuid::Uuid;
 
 pub type TaskId = String;
 
@@ -98,6 +99,54 @@ pub enum ChecksumAlgorithm {
     Md5,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PostQueueAction {
+    #[default]
+    None,
+    ExitApp,
+    Sleep,
+    Hibernate,
+    Shutdown,
+}
+
+impl PostQueueAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PostQueueAction::None => "none",
+            PostQueueAction::ExitApp => "exitApp",
+            PostQueueAction::Sleep => "sleep",
+            PostQueueAction::Hibernate => "hibernate",
+            PostQueueAction::Shutdown => "shutdown",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "exitApp" => PostQueueAction::ExitApp,
+            "sleep" => PostQueueAction::Sleep,
+            "hibernate" => PostQueueAction::Hibernate,
+            "shutdown" => PostQueueAction::Shutdown,
+            _ => PostQueueAction::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadQueue {
+    pub id: String,
+    pub name: String,
+    pub max_concurrent: usize,
+    pub schedule_enabled: bool,
+    pub start_time_hhmm: Option<String>,
+    pub stop_time_hhmm: Option<String>,
+    pub post_action: PostQueueAction,
+    #[serde(default)]
+    pub is_running: bool,
+    pub is_builtin: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteFile {
@@ -130,11 +179,15 @@ pub struct Task {
     pub filename: String,
     pub output_folder: PathBuf,
     pub category_id: String,
+    #[serde(default)]
+    pub queue_id: Option<String>,
     pub pack_id: String,
     pub status: TaskStatus,
     pub total_size: Option<u64>,
     pub downloaded_bytes: u64,
     pub speed_bps: u64,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
     pub eta_seconds: Option<u64>,
     pub supports_range: bool,
     pub connections: u8,
@@ -170,7 +223,11 @@ pub struct AddTaskOptions {
     #[serde(default)]
     pub category_id: Option<String>,
     #[serde(default)]
+    pub queue_id: Option<String>,
+    #[serde(default)]
     pub connections: Option<u8>,
+    #[serde(default)]
+    pub speed_limit_bps: Option<u64>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -187,6 +244,15 @@ fn default_true() -> bool {
     true
 }
 
+fn default_pairing_code() -> String {
+    let raw = Uuid::new_v4().simple().to_string();
+    format!("VDM-{}", raw[..4].to_ascii_uppercase())
+}
+
+fn default_bridge_token() -> String {
+    format!("vdm_{}", Uuid::new_v4().simple())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -196,6 +262,18 @@ pub struct AppSettings {
     pub conflict_policy: ConflictPolicy,
     pub speed_limit_bps: u64,
     pub theme: String,
+    #[serde(default)]
+    pub clipboard_monitor_enabled: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
+    #[serde(default)]
+    pub github_mirror_prefix: String,
+    #[serde(default = "default_true")]
+    pub browser_bridge_enabled: bool,
+    #[serde(default = "default_pairing_code")]
+    pub pairing_code: String,
+    #[serde(default = "default_bridge_token")]
+    pub bridge_token: String,
 }
 
 impl Default for AppSettings {
@@ -207,7 +285,13 @@ impl Default for AppSettings {
             max_concurrent_downloads: 3,
             conflict_policy: ConflictPolicy::AutoRename,
             speed_limit_bps: 0,
-            theme: "system".to_string(),
+            theme: "dark".to_string(),
+            clipboard_monitor_enabled: false,
+            minimize_to_tray_on_close: true,
+            github_mirror_prefix: String::new(),
+            browser_bridge_enabled: true,
+            pairing_code: default_pairing_code(),
+            bridge_token: default_bridge_token(),
         }
     }
 }

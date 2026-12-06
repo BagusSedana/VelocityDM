@@ -1,5 +1,7 @@
 use crate::error::CoreError;
-use crate::models::{AppSettings, Category, ChecksumAlgorithm, Task, TaskStatus};
+use crate::models::{
+    AppSettings, Category, ChecksumAlgorithm, DownloadQueue, PostQueueAction, Task, TaskStatus,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,10 +31,12 @@ impl StateStore {
                 filename TEXT NOT NULL,
                 output_folder TEXT NOT NULL,
                 category_id TEXT NOT NULL,
+                queue_id TEXT,
                 pack_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 total_size INTEGER,
                 downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                speed_limit_bps INTEGER NOT NULL DEFAULT 0,
                 supports_range INTEGER NOT NULL DEFAULT 0,
                 connections INTEGER NOT NULL DEFAULT 8,
                 headers_json TEXT NOT NULL DEFAULT '{}',
@@ -52,6 +56,16 @@ impl StateStore {
                 folder_template TEXT NOT NULL,
                 is_builtin INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS queues (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                max_concurrent INTEGER NOT NULL DEFAULT 2,
+                schedule_enabled INTEGER NOT NULL DEFAULT 0,
+                start_time_hhmm TEXT,
+                stop_time_hhmm TEXT,
+                post_action TEXT NOT NULL DEFAULT 'none',
+                is_builtin INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS recent_folders (
                 path TEXT PRIMARY KEY,
                 last_used_seq INTEGER NOT NULL
@@ -61,6 +75,13 @@ impl StateStore {
                 value_json TEXT NOT NULL
             );",
         )?;
+
+        // Idempotent column migrations for Phase 1 databases
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN queue_id TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN speed_limit_bps INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -79,11 +100,11 @@ impl StateStore {
         let checksums_json = serde_json::to_string(&task.checksums)?;
         conn.execute(
             "INSERT INTO tasks (
-                id, url, referer_url, filename, output_folder, category_id, pack_id,
-                status, total_size, downloaded_bytes, supports_range, connections,
+                id, url, referer_url, filename, output_folder, category_id, queue_id, pack_id,
+                status, total_size, downloaded_bytes, speed_limit_bps, supports_range, connections,
                 headers_json, etag, last_modified, error_message, checksums_json,
                 description, created_at, updated_at, completed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 task.id,
                 task.url,
@@ -91,10 +112,12 @@ impl StateStore {
                 task.filename,
                 task.output_folder.to_string_lossy().as_ref(),
                 task.category_id,
+                task.queue_id,
                 task.pack_id,
                 task.status.as_str(),
                 task.total_size.map(|v| v as i64),
                 task.downloaded_bytes as i64,
+                task.speed_limit_bps as i64,
                 i32::from(task.supports_range),
                 i32::from(task.connections),
                 headers_json,
@@ -122,20 +145,22 @@ impl StateStore {
                 filename = ?4,
                 output_folder = ?5,
                 category_id = ?6,
-                pack_id = ?7,
-                status = ?8,
-                total_size = ?9,
-                downloaded_bytes = ?10,
-                supports_range = ?11,
-                connections = ?12,
-                headers_json = ?13,
-                etag = ?14,
-                last_modified = ?15,
-                error_message = ?16,
-                checksums_json = ?17,
-                description = ?18,
-                updated_at = ?19,
-                completed_at = ?20
+                queue_id = ?7,
+                pack_id = ?8,
+                status = ?9,
+                total_size = ?10,
+                downloaded_bytes = ?11,
+                speed_limit_bps = ?12,
+                supports_range = ?13,
+                connections = ?14,
+                headers_json = ?15,
+                etag = ?16,
+                last_modified = ?17,
+                error_message = ?18,
+                checksums_json = ?19,
+                description = ?20,
+                updated_at = ?21,
+                completed_at = ?22
              WHERE id = ?1",
             params![
                 task.id,
@@ -144,10 +169,12 @@ impl StateStore {
                 task.filename,
                 task.output_folder.to_string_lossy().as_ref(),
                 task.category_id,
+                task.queue_id,
                 task.pack_id,
                 task.status.as_str(),
                 task.total_size.map(|v| v as i64),
                 task.downloaded_bytes as i64,
+                task.speed_limit_bps as i64,
                 i32::from(task.supports_range),
                 i32::from(task.connections),
                 headers_json,
@@ -166,8 +193,8 @@ impl StateStore {
     pub fn get_task(&self, id: &str) -> Result<Option<Task>, CoreError> {
         let conn = self.conn.lock().expect("state store mutex poisoned");
         conn.query_row(
-            "SELECT id, url, referer_url, filename, output_folder, category_id, pack_id,
-                    status, total_size, downloaded_bytes, supports_range, connections,
+            "SELECT id, url, referer_url, filename, output_folder, category_id, queue_id, pack_id,
+                    status, total_size, downloaded_bytes, speed_limit_bps, supports_range, connections,
                     headers_json, etag, last_modified, error_message, checksums_json,
                     description, created_at, updated_at, completed_at
              FROM tasks WHERE id = ?1",
@@ -181,8 +208,8 @@ impl StateStore {
     pub fn list_tasks(&self) -> Result<Vec<Task>, CoreError> {
         let conn = self.conn.lock().expect("state store mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, url, referer_url, filename, output_folder, category_id, pack_id,
-                    status, total_size, downloaded_bytes, supports_range, connections,
+            "SELECT id, url, referer_url, filename, output_folder, category_id, queue_id, pack_id,
+                    status, total_size, downloaded_bytes, speed_limit_bps, supports_range, connections,
                     headers_json, etag, last_modified, error_message, checksums_json,
                     description, created_at, updated_at, completed_at
              FROM tasks ORDER BY created_at DESC",
@@ -256,14 +283,76 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn list_queues(&self) -> Result<Vec<DownloadQueue>, CoreError> {
+        let conn = self.conn.lock().expect("state store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, max_concurrent, schedule_enabled, start_time_hhmm, stop_time_hhmm, post_action, is_builtin
+             FROM queues ORDER BY is_builtin DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let post_str: String = row.get(6)?;
+            Ok(DownloadQueue {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                max_concurrent: row.get::<_, i64>(2)?.max(1) as usize,
+                schedule_enabled: row.get::<_, i32>(3)? != 0,
+                start_time_hhmm: row.get(4)?,
+                stop_time_hhmm: row.get(5)?,
+                post_action: PostQueueAction::from_db_str(&post_str),
+                is_running: false,
+                is_builtin: row.get::<_, i32>(7)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_queue(&self, queue: &DownloadQueue) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("state store mutex poisoned");
+        conn.execute(
+            "INSERT INTO queues (
+                id, name, max_concurrent, schedule_enabled, start_time_hhmm, stop_time_hhmm, post_action, is_builtin
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                max_concurrent = excluded.max_concurrent,
+                schedule_enabled = excluded.schedule_enabled,
+                start_time_hhmm = excluded.start_time_hhmm,
+                stop_time_hhmm = excluded.stop_time_hhmm,
+                post_action = excluded.post_action",
+            params![
+                queue.id,
+                queue.name,
+                queue.max_concurrent.max(1) as i64,
+                i32::from(queue.schedule_enabled),
+                queue.start_time_hhmm,
+                queue.stop_time_hhmm,
+                queue.post_action.as_str(),
+                i32::from(queue.is_builtin),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_queue(&self, id: &str) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("state store mutex poisoned");
+        conn.execute(
+            "DELETE FROM queues WHERE id = ?1 AND is_builtin = 0",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     pub fn add_recent_folder(&self, folder: &Path) -> Result<(), CoreError> {
         let conn = self.conn.lock().expect("state store mutex poisoned");
-        let next_seq: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(last_used_seq), 0) + 1 FROM recent_folders",
-                [],
-                |row| row.get(0),
-            )?;
+        let next_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(last_used_seq), 0) + 1 FROM recent_folders",
+            [],
+            |row| row.get(0),
+        )?;
         conn.execute(
             "INSERT INTO recent_folders (path, last_used_seq) VALUES (?1, ?2)
              ON CONFLICT(path) DO UPDATE SET last_used_seq = excluded.last_used_seq",
@@ -299,7 +388,13 @@ impl StateStore {
             .optional()?;
         match raw {
             Some(json) => Ok(serde_json::from_str(&json)?),
-            None => Ok(AppSettings::default()),
+            None => {
+                // Persist generated pairing code & bridge token immediately so they stay stable across restarts
+                let defaults = AppSettings::default();
+                drop(conn);
+                let _ = self.save_settings(&defaults);
+                Ok(defaults)
+            }
         }
     }
 
@@ -316,13 +411,14 @@ impl StateStore {
 }
 
 fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
-    let status_str: String = row.get(7)?;
-    let total_size: Option<i64> = row.get(8)?;
-    let downloaded_bytes: i64 = row.get(9)?;
-    let supports_range: i32 = row.get(10)?;
-    let connections: i32 = row.get(11)?;
-    let headers_json: String = row.get(12)?;
-    let checksums_json: String = row.get(16)?;
+    let status_str: String = row.get(8)?;
+    let total_size: Option<i64> = row.get(9)?;
+    let downloaded_bytes: i64 = row.get(10)?;
+    let speed_limit_bps: i64 = row.get(11)?;
+    let supports_range: i32 = row.get(12)?;
+    let connections: i32 = row.get(13)?;
+    let headers_json: String = row.get(14)?;
+    let checksums_json: String = row.get(18)?;
 
     let headers: BTreeMap<String, String> = serde_json::from_str(&headers_json).unwrap_or_default();
     let checksums: BTreeMap<ChecksumAlgorithm, String> =
@@ -335,23 +431,25 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         filename: row.get(3)?,
         output_folder: PathBuf::from(row.get::<_, String>(4)?),
         category_id: row.get(5)?,
-        pack_id: row.get(6)?,
+        queue_id: row.get(6)?,
+        pack_id: row.get(7)?,
         status: TaskStatus::from_db_str(&status_str),
         total_size: total_size.map(|v| v.max(0) as u64),
         downloaded_bytes: downloaded_bytes.max(0) as u64,
         speed_bps: 0,
+        speed_limit_bps: speed_limit_bps.max(0) as u64,
         eta_seconds: None,
         supports_range: supports_range != 0,
         connections: connections.clamp(1, 32) as u8,
         headers,
-        etag: row.get(13)?,
-        last_modified: row.get(14)?,
-        error_message: row.get(15)?,
+        etag: row.get(15)?,
+        last_modified: row.get(16)?,
+        error_message: row.get(17)?,
         checksums,
-        description: row.get(17)?,
-        created_at: row.get(18)?,
-        updated_at: row.get(19)?,
-        completed_at: row.get(20)?,
+        description: row.get(19)?,
+        created_at: row.get(20)?,
+        updated_at: row.get(21)?,
+        completed_at: row.get(22)?,
         segments: Vec::new(),
     })
 }

@@ -699,7 +699,7 @@ async fn run_worker_loop(
     transport: Arc<dyn HttpTransport>,
     coord: Arc<SegmentCoordinator>,
     writer: Arc<PositionalFileWriter>,
-    limiter: Arc<crate::speed_limiter::TokenBucketLimiter>,
+    limiter: Arc<crate::speed_limiter::CompositeLimiter>,
     url: String,
     headers: BTreeMap<String, String>,
     total_size: u64,

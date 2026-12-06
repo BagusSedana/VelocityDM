@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
@@ -11,6 +12,7 @@ pub struct TokenBucketLimiter {
 struct BucketState {
     tokens: f64,
     last_refill: Instant,
+    last_seen_limit: u64,
 }
 
 impl TokenBucketLimiter {
@@ -19,8 +21,9 @@ impl TokenBucketLimiter {
         Self {
             limit_bps: AtomicU64::new(limit_bps),
             state: Mutex::new(BucketState {
-                tokens: limit_bps as f64,
+                tokens: 0.0,
                 last_refill: Instant::now(),
+                last_seen_limit: limit_bps,
             }),
         }
     }
@@ -42,10 +45,18 @@ impl TokenBucketLimiter {
         let wait_duration = {
             let mut st = self.state.lock().await;
             let now = Instant::now();
+            if st.last_seen_limit != limit {
+                // Reset burst credit whenever limit changes live
+                st.tokens = 0.0;
+                st.last_refill = now;
+                st.last_seen_limit = limit;
+            }
             let elapsed = now.duration_since(st.last_refill).as_secs_f64();
             st.last_refill = now;
             let rate = limit as f64;
-            st.tokens = (st.tokens + elapsed * rate).min(rate);
+            // Small burst window (0.25s) keeps throttling responsive without long pauses
+            let burst = (rate * 0.25).max(16384.0);
+            st.tokens = (st.tokens + elapsed * rate).min(burst);
             st.tokens -= bytes as f64;
             if st.tokens < 0.0 {
                 let deficit = -st.tokens;
@@ -58,6 +69,27 @@ impl TokenBucketLimiter {
         if let Some(dur) = wait_duration {
             sleep(dur).await;
         }
+    }
+}
+
+/// Applies both global and per-task rate limits cleanly without pausing active workers.
+pub struct CompositeLimiter {
+    global: Arc<TokenBucketLimiter>,
+    task: Arc<TokenBucketLimiter>,
+}
+
+impl CompositeLimiter {
+    pub fn new(global: Arc<TokenBucketLimiter>, task: Arc<TokenBucketLimiter>) -> Self {
+        Self { global, task }
+    }
+
+    pub async fn acquire(&self, bytes: usize) {
+        self.global.acquire(bytes).await;
+        self.task.acquire(bytes).await;
+    }
+
+    pub fn task_limiter(&self) -> &Arc<TokenBucketLimiter> {
+        &self.task
     }
 }
 

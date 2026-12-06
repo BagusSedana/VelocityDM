@@ -5,9 +5,10 @@ use crate::models::{
     AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, RemoteFile, Task, TaskId, TaskStatus,
 };
 use crate::packs::{DownloadRequest, ProgressReport};
+use crate::platform::rewrite_mirror_url;
 use crate::services::category_service::CategoryService;
 use crate::services::pack_registry::PackRegistry;
-use crate::speed_limiter::TokenBucketLimiter;
+use crate::speed_limiter::{CompositeLimiter, TokenBucketLimiter};
 use crate::storage::StateStore;
 use chrono::Utc;
 use md5::Md5;
@@ -26,6 +27,7 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(200);
 struct RunningHandle {
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
+    task_limiter: Arc<TokenBucketLimiter>,
 }
 
 pub struct TaskService {
@@ -48,14 +50,12 @@ impl TaskService {
     ) -> Result<Arc<Self>, CoreError> {
         let mut map = HashMap::new();
         for mut task in store.list_tasks()? {
-            // Normalize interrupted Running tasks from a previous crash into Paused
             if task.status == TaskStatus::Running {
                 task.status = TaskStatus::Paused;
                 task.speed_bps = 0;
                 task.eta_seconds = None;
                 let _ = store.update_task(&task);
             }
-            // Hydrate saved segment states if a .vdmmeta exists
             if task.status != TaskStatus::Completed {
                 let meta_path = meta_path_for(&task.target_path());
                 if let Ok(meta) = ResumeMeta::load(&meta_path) {
@@ -81,27 +81,28 @@ impl TaskService {
         url: &str,
         headers: &BTreeMap<String, String>,
     ) -> Result<RemoteFile, CoreError> {
+        let settings = self.store.get_settings().unwrap_or_default();
+        let effective_url = rewrite_mirror_url(url, &settings.github_mirror_prefix);
         let pack = self
             .packs
-            .resolve_for_url(url)
+            .resolve_for_url(&effective_url)
             .ok_or_else(|| CoreError::InvalidUrl(format!("unsupported URL scheme: {url}")))?;
-        pack.probe(url, headers).await
+        pack.probe(&effective_url, headers).await
     }
 
-    pub async fn add_task(
-        self: &Arc<Self>,
-        opts: AddTaskOptions,
-    ) -> Result<Task, CoreError> {
+    pub async fn add_task(self: &Arc<Self>, opts: AddTaskOptions) -> Result<Task, CoreError> {
+        let settings = self.store.get_settings()?;
+        let effective_url = rewrite_mirror_url(&opts.url, &settings.github_mirror_prefix);
         let pack = self
             .packs
-            .resolve_for_url(&opts.url)
-            .ok_or_else(|| CoreError::InvalidUrl(format!("unsupported URL scheme: {}", opts.url)))?;
-
-        let settings = self.store.get_settings()?;
+            .resolve_for_url(&effective_url)
+            .ok_or_else(|| {
+                CoreError::InvalidUrl(format!("unsupported URL scheme: {}", opts.url))
+            })?;
 
         let probed = match opts.probed {
             Some(p) => Some(p),
-            None => pack.probe(&opts.url, &opts.headers).await.ok(),
+            None => pack.probe(&effective_url, &opts.headers).await.ok(),
         };
 
         let raw_name = opts
@@ -109,17 +110,15 @@ impl TaskService {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| probed.as_ref().map(|p| p.filename.clone()))
-            .unwrap_or_else(|| {
-                crate::transport::extract_filename(None, &opts.url)
-            });
+            .unwrap_or_else(|| crate::transport::extract_filename(None, &opts.url));
         let safe_name = sanitize_filename(&raw_name);
 
         let category: Category = match opts.category_id.as_deref() {
-            Some(cid) => self
+            Some(cid) if !cid.is_empty() => self
                 .categories
                 .get_by_id(cid)?
                 .unwrap_or_else(|| self.categories.match_category_for_filename(&safe_name)),
-            None => self.categories.match_category_for_filename(&safe_name),
+            _ => self.categories.match_category_for_filename(&safe_name),
         };
 
         let output_folder: PathBuf = opts
@@ -142,22 +141,28 @@ impl TaskService {
             .unwrap_or(settings.default_connections)
             .clamp(1, 32);
 
+        let initial_status = if opts.start_immediately {
+            TaskStatus::Waiting
+        } else if opts.queue_id.is_some() {
+            TaskStatus::Queued
+        } else {
+            TaskStatus::Paused
+        };
+
         let task = Task {
             id: format!("tsk_{}", Uuid::new_v4().simple()),
-            url: opts.url,
+            url: effective_url,
             referer_url: opts.referer_url,
             filename: final_filename,
             output_folder,
             category_id: category.id,
+            queue_id: opts.queue_id,
             pack_id: pack.id().to_string(),
-            status: if opts.start_immediately {
-                TaskStatus::Waiting
-            } else {
-                TaskStatus::Paused
-            },
+            status: initial_status,
             total_size: probed.as_ref().and_then(|p| p.file_size),
             downloaded_bytes: 0,
             speed_bps: 0,
+            speed_limit_bps: opts.speed_limit_bps.unwrap_or(0),
             eta_seconds: None,
             supports_range: probed.as_ref().map(|p| p.supports_range).unwrap_or(false),
             connections,
@@ -191,6 +196,69 @@ impl TaskService {
         Ok(latest)
     }
 
+    pub fn mark_queued(&self, id: &str) -> Result<(), CoreError> {
+        let updated = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let t = tasks
+                .get_mut(id)
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            if t.status != TaskStatus::Completed && t.status != TaskStatus::Running {
+                t.status = TaskStatus::Queued;
+                t.error_message = None;
+                t.updated_at = Utc::now().timestamp();
+                self.store.update_task(t)?;
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(task) = updated {
+            let _ = self.events.send(EngineEvent::TaskUpdated { task });
+        }
+        Ok(())
+    }
+
+    pub fn set_task_queue(&self, id: &str, queue_id: Option<String>) -> Result<Task, CoreError> {
+        let updated = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let t = tasks
+                .get_mut(id)
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            t.queue_id = queue_id;
+            t.updated_at = Utc::now().timestamp();
+            self.store.update_task(t)?;
+            t.clone()
+        };
+        let _ = self.events.send(EngineEvent::TaskUpdated {
+            task: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    pub fn set_task_speed_limit(&self, id: &str, limit_bps: u64) -> Result<Task, CoreError> {
+        // Live update active worker limiter if running
+        {
+            let running = self.running.lock().expect("running lock poisoned");
+            if let Some(handle) = running.get(id) {
+                handle.task_limiter.set_limit(limit_bps);
+            }
+        }
+        let updated = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let t = tasks
+                .get_mut(id)
+                .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            t.speed_limit_bps = limit_bps;
+            t.updated_at = Utc::now().timestamp();
+            self.store.update_task(t)?;
+            t.clone()
+        };
+        let _ = self.events.send(EngineEvent::TaskUpdated {
+            task: updated.clone(),
+        });
+        Ok(updated)
+    }
+
     pub async fn start_task(self: &Arc<Self>, id: &str) -> Result<(), CoreError> {
         let settings = self.store.get_settings()?;
 
@@ -218,18 +286,25 @@ impl TaskService {
                 t.error_message = None;
                 t.updated_at = Utc::now().timestamp();
                 self.store.update_task(t)?;
-                // Reserve running slot atomically BEFORE dropping self.running lock!
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let (done_tx, done_rx) = watch::channel(false);
-                running.insert(t.id.clone(), RunningHandle { cancel_tx, done_rx });
-                (t.clone(), Some((cancel_rx, done_tx)))
+                let task_limiter = Arc::new(TokenBucketLimiter::new(t.speed_limit_bps));
+                running.insert(
+                    t.id.clone(),
+                    RunningHandle {
+                        cancel_tx,
+                        done_rx,
+                        task_limiter: Arc::clone(&task_limiter),
+                    },
+                );
+                (t.clone(), Some((cancel_rx, done_tx, task_limiter)))
             }
         };
 
         let (task, channels) = launch_info;
         let _ = self.events.send(EngineEvent::TaskUpdated { task: task.clone() });
-        if let Some((cancel_rx, done_tx)) = channels {
-            self.spawn_worker(task, cancel_rx, done_tx);
+        if let Some((cancel_rx, done_tx, task_limiter)) = channels {
+            self.spawn_worker(task, cancel_rx, done_tx, task_limiter);
         }
         Ok(())
     }
@@ -239,6 +314,7 @@ impl TaskService {
         task: Task,
         cancel_rx: watch::Receiver<bool>,
         done_tx: watch::Sender<bool>,
+        task_limiter: Arc<TokenBucketLimiter>,
     ) {
         let pack = match self
             .packs
@@ -308,12 +384,17 @@ impl TaskService {
             }
         });
 
+        let composite_limiter = Arc::new(CompositeLimiter::new(
+            Arc::clone(&self.global_limiter),
+            task_limiter,
+        ));
+
         let req = DownloadRequest {
             url: task.url.clone(),
             target_path: task.target_path(),
             headers: task.headers.clone(),
             connections: task.connections,
-            speed_limiter: Arc::clone(&self.global_limiter),
+            speed_limiter: composite_limiter,
             cancel_rx,
             on_progress,
         };
@@ -361,7 +442,6 @@ impl TaskService {
                                     .sum();
                                 t.segments = meta.segments;
                             } else {
-                                // Non-resumable single stream (no .vdmmeta): clear stale progress
                                 t.downloaded_bytes = 0;
                                 t.segments.clear();
                                 t.supports_range = false;
@@ -418,14 +498,19 @@ impl TaskService {
         }
     }
 
-    fn promote_waiting_tasks(self: &Arc<Self>) {
+    pub fn promote_waiting_tasks(self: &Arc<Self>) {
         let max_concurrent = self
             .store
             .get_settings()
             .map(|s| s.max_concurrent_downloads.max(1))
             .unwrap_or(3);
 
-        let to_start: Vec<(Task, watch::Receiver<bool>, watch::Sender<bool>)> = {
+        let to_start: Vec<(
+            Task,
+            watch::Receiver<bool>,
+            watch::Sender<bool>,
+            Arc<TokenBucketLimiter>,
+        )> = {
             let mut running = self.running.lock().expect("running lock poisoned");
             let available = max_concurrent.saturating_sub(running.len());
             if available == 0 {
@@ -447,16 +532,24 @@ impl TaskService {
                     let _ = self.store.update_task(t);
                     let (cancel_tx, cancel_rx) = watch::channel(false);
                     let (done_tx, done_rx) = watch::channel(false);
-                    running.insert(t.id.clone(), RunningHandle { cancel_tx, done_rx });
-                    out.push((t.clone(), cancel_rx, done_tx));
+                    let task_limiter = Arc::new(TokenBucketLimiter::new(t.speed_limit_bps));
+                    running.insert(
+                        t.id.clone(),
+                        RunningHandle {
+                            cancel_tx,
+                            done_rx,
+                            task_limiter: Arc::clone(&task_limiter),
+                        },
+                    );
+                    out.push((t.clone(), cancel_rx, done_tx, task_limiter));
                 }
             }
             out
         };
 
-        for (task, cancel_rx, done_tx) in to_start {
+        for (task, cancel_rx, done_tx, task_limiter) in to_start {
             let _ = self.events.send(EngineEvent::TaskUpdated { task: task.clone() });
-            self.spawn_worker(task, cancel_rx, done_tx);
+            self.spawn_worker(task, cancel_rx, done_tx, task_limiter);
         }
     }
 
@@ -470,18 +563,19 @@ impl TaskService {
 
         if let Some((cancel_tx, mut done_rx)) = handle_pair {
             let _ = cancel_tx.send(true);
-            // watch::Receiver::wait_for never misses prior signals, eliminating missed-Notify races
             let _ = done_rx.wait_for(|&finished| finished).await;
             return Ok(());
         }
 
-        // Not actively running (e.g. Waiting or Queued): transition directly to Paused
         let updated = {
             let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
             let t = tasks
                 .get_mut(id)
                 .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
-            if matches!(t.status, TaskStatus::Waiting | TaskStatus::Queued | TaskStatus::Running) {
+            if matches!(
+                t.status,
+                TaskStatus::Waiting | TaskStatus::Queued | TaskStatus::Running
+            ) {
                 t.status = TaskStatus::Paused;
                 t.speed_bps = 0;
                 t.eta_seconds = None;
@@ -519,7 +613,6 @@ impl TaskService {
     }
 
     pub async fn remove_task(&self, id: &str, delete_files: bool) -> Result<(), CoreError> {
-        // Stop cleanly first if active
         let _ = self.pause_task(id).await;
 
         let removed = {
@@ -537,7 +630,6 @@ impl TaskService {
         if delete_files {
             let _ = std::fs::remove_file(&target);
         } else if removed.status != TaskStatus::Completed {
-            // Clean up untouched 0-byte placeholder if user cancelled/removed unfinished task
             if let Ok(md) = std::fs::metadata(&target) {
                 if md.len() == 0 {
                     let _ = std::fs::remove_file(&target);
@@ -561,6 +653,11 @@ impl TaskService {
             let t = tasks
                 .get(id)
                 .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+            if t.status != TaskStatus::Completed {
+                return Err(CoreError::Other(
+                    "Checksum verification is only available for completed downloads".to_string(),
+                ));
+            }
             t.target_path()
         };
 
@@ -614,7 +711,6 @@ impl TaskService {
             }
         }
 
-        // Update .vdmmeta ETag/Last-Modified so resuming from the new mirror keeps progress
         let meta_path = meta_path_for(&existing.target_path());
         if let Ok(mut meta) = ResumeMeta::load(&meta_path) {
             meta.etag = remote.etag.clone();
@@ -662,8 +758,17 @@ impl TaskService {
         self.store.get_settings()
     }
 
-    pub fn save_settings(&self, settings: AppSettings) -> Result<(), CoreError> {
+    pub fn save_settings(self: &Arc<Self>, settings: AppSettings) -> Result<(), CoreError> {
         self.global_limiter.set_limit(settings.speed_limit_bps);
+        self.store.save_settings(&settings)?;
+        self.promote_waiting_tasks();
+        Ok(())
+    }
+
+    pub fn set_global_speed_limit(&self, limit_bps: u64) -> Result<(), CoreError> {
+        self.global_limiter.set_limit(limit_bps);
+        let mut settings = self.store.get_settings()?;
+        settings.speed_limit_bps = limit_bps;
         self.store.save_settings(&settings)
     }
 }
