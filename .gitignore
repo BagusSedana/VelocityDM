@@ -1,0 +1,25 @@
+# Rust / Cargo
+/target
+Cargo.lock.bak
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Runtime & database artifacts
+*.vdmmeta
+*.vdmmeta.tmp
+*.db
+*.db-wal
+*.db-shm
+
+# Superpowers scratch ledger
+.superpowers/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
