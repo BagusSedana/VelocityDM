@@ -245,8 +245,13 @@ fn default_true() -> bool {
 }
 
 fn default_pairing_code() -> String {
-    let raw = Uuid::new_v4().simple().to_string();
-    format!("VDM-{}", raw[..4].to_ascii_uppercase())
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let bytes = *Uuid::new_v4().as_bytes();
+    let chars: String = bytes[..8]
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect();
+    format!("VDM-{}-{}", &chars[..4], &chars[4..8])
 }
 
 fn default_bridge_token() -> String {

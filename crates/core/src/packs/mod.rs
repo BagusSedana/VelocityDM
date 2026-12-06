@@ -37,6 +37,7 @@ pub struct DownloadResult {
     pub supports_range: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub final_path: Option<PathBuf>,
 }
 
 #[async_trait]

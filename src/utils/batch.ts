@@ -26,9 +26,14 @@ function expandSingleLine(line: string, limit: number): string[] {
   }
 
   if (match[3] !== undefined && match[4] !== undefined) {
-    const startCode = match[3].charCodeAt(0);
-    const endCode = match[4].charCodeAt(0);
-    if (startCode > endCode) return [line];
+    const a = match[3];
+    const b = match[4];
+    const sameCase =
+      (a >= "a" && a <= "z" && b >= "a" && b <= "z") ||
+      (a >= "A" && a <= "Z" && b >= "A" && b <= "Z");
+    const startCode = a.charCodeAt(0);
+    const endCode = b.charCodeAt(0);
+    if (!sameCase || startCode > endCode) return [line];
     for (let c = startCode; c <= endCode && out.length < limit; c++) {
       out.push(`${prefix}${String.fromCharCode(c)}${suffix}`);
     }

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { classifyMediaResponse, TabMediaStore } from "./media-sniffer";
+import {
+  classifyMediaResponse,
+  extractDownloadExtension,
+  TabMediaStore,
+} from "./media-sniffer";
 
 describe("media-sniffer", () => {
   it("classifies HLS playlists, DASH manifests, and MP4 streams while ignoring raw .ts chunks", () => {
@@ -67,5 +71,26 @@ describe("media-sniffer", () => {
     expect(store.list(10).length).toBe(1);
     store.clearTab(10);
     expect(store.list(10).length).toBe(0);
+  });
+
+  it("extracts download extension strictly from filename or URL pathname last segment", () => {
+    expect(extractDownloadExtension("report.zip", "https://example.com/download")).toBe("zip");
+    expect(extractDownloadExtension("", "https://example.com/download")).toBe("");
+    expect(
+      extractDownloadExtension("", "https://cdn.example.com/files/archive.tar.gz?token=1"),
+    ).toBe("gz");
+    expect(
+      extractDownloadExtension("C:\\Downloads\\installer.exe", "https://example.com/get"),
+    ).toBe("exe");
+  });
+
+  it("does not throw on malformed percent-encoding in media URLs", () => {
+    expect(
+      classifyMediaResponse(
+        "https://cdn.example.com/video/100%ZZ_broken.mp4",
+        "video/mp4",
+        2_000_000,
+      ),
+    ).toEqual({ kind: "video", filename: "100%ZZ_broken.mp4" });
   });
 });

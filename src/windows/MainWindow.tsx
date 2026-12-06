@@ -77,6 +77,8 @@ export function MainWindow() {
     setSelectedTaskIds,
     toggleTheme,
     clearError,
+    suppressClipboardUrl,
+    setRelinkCaptureTask,
     startTask,
     pauseTask,
     pauseAll,
@@ -118,25 +120,42 @@ export function MainWindow() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [openFileInfoWindow]);
 
-  // Optional Clipboard URL monitor when enabled in settings
+  // Optional Clipboard URL monitor when enabled in settings (checks on focus + 2s interval; never self-triggers)
   useEffect(() => {
     if (!settings?.clipboardMonitorEnabled) return;
-    const timer = setInterval(() => {
+
+    // Snapshot current clipboard once on enable so pre-existing clipboard text doesn't unexpectedly pop up
+    void navigator.clipboard
+      .readText()
+      .then((raw) => {
+        lastClipboardRef.current = raw.trim();
+      })
+      .catch(() => {});
+
+    const inspectClipboard = () => {
       if (!document.hasFocus()) return;
       void navigator.clipboard
         .readText()
         .then((raw) => {
           const text = raw.trim();
+          const suppressed = useEngineStore.getState().suppressedClipboardUrl;
           if (
             !text ||
             text === lastClipboardRef.current ||
+            text === suppressed ||
             (!text.startsWith("http://") && !text.startsWith("https://"))
           ) {
             return;
           }
-          const cleanPath = text.split("?")[0];
-          const ext = cleanPath.includes(".")
-            ? cleanPath.split(".").pop()!.toLowerCase()
+          let pathname = "";
+          try {
+            pathname = new URL(text).pathname;
+          } catch {
+            return;
+          }
+          const lastSeg = pathname.split("/").filter(Boolean).pop() ?? "";
+          const ext = lastSeg.includes(".")
+            ? lastSeg.split(".").pop()!.toLowerCase()
             : "";
           if (CLIPBOARD_EXTS.has(ext)) {
             lastClipboardRef.current = text;
@@ -144,8 +163,15 @@ export function MainWindow() {
           }
         })
         .catch(() => {});
-    }, 2000);
-    return () => clearInterval(timer);
+    };
+
+    const onFocus = () => inspectClipboard();
+    window.addEventListener("focus", onFocus);
+    const timer = setInterval(inspectClipboard, 2000);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      clearInterval(timer);
+    };
   }, [settings?.clipboardMonitorEnabled, openFileInfoWindow]);
 
   const counts = useMemo(() => {
@@ -251,6 +277,7 @@ export function MainWindow() {
     setRelinkBusy(true);
     try {
       await relinkTask(primaryTask.id, relinkUrl.trim());
+      await setRelinkCaptureTask(null);
       await startTask(primaryTask.id);
       setRelinkUrl("");
       setRelinkOpen(false);
@@ -625,6 +652,11 @@ export function MainWindow() {
               onRevealFolder={(id) => void revealInExplorer(id)}
               onOpenProgress={(id) => void openProgressWindow(id)}
               onVerifySha256={(id) => void verifyChecksum(id, "sha256")}
+              onCopyUrl={(u) => {
+                suppressClipboardUrl(u);
+                lastClipboardRef.current = u;
+                void navigator.clipboard.writeText(u);
+              }}
             />
           )}
 
@@ -668,8 +700,10 @@ export function MainWindow() {
                     <button
                       type="button"
                       onClick={() => {
+                        const nextOpen = !relinkOpen;
                         setRelinkUrl(primaryTask.url);
-                        setRelinkOpen((v) => !v);
+                        setRelinkOpen(nextOpen);
+                        void setRelinkCaptureTask(nextOpen ? primaryTask.id : null);
                       }}
                       className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
                       style={{ borderColor: "var(--amber)", color: "var(--amber)" }}

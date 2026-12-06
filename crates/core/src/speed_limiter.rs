@@ -91,6 +91,15 @@ impl CompositeLimiter {
     pub fn task_limiter(&self) -> &Arc<TokenBucketLimiter> {
         &self.task
     }
+
+    /// Returns the effective bytes-per-second cap (0 = unlimited).
+    pub fn effective_limit_bps(&self) -> u64 {
+        match (self.global.limit(), self.task.limit()) {
+            (0, t) => t,
+            (g, 0) => g,
+            (g, t) => g.min(t),
+        }
+    }
 }
 
 pub struct EmaSpeedMeter {

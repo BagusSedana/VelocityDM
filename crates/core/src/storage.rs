@@ -76,12 +76,25 @@ impl StateStore {
             );",
         )?;
 
-        // Idempotent column migrations for Phase 1 databases
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN queue_id TEXT", []);
-        let _ = conn.execute(
-            "ALTER TABLE tasks ADD COLUMN speed_limit_bps INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        // Idempotent column migrations for Phase 1 databases using PRAGMA table_info
+        let existing_cols = {
+            let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut cols = std::collections::HashSet::new();
+            for col in rows {
+                cols.insert(col?);
+            }
+            cols
+        };
+        if !existing_cols.contains("queue_id") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN queue_id TEXT", [])?;
+        }
+        if !existing_cols.contains("speed_limit_bps") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN speed_limit_bps INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -339,6 +352,10 @@ impl StateStore {
 
     pub fn delete_queue(&self, id: &str) -> Result<(), CoreError> {
         let conn = self.conn.lock().expect("state store mutex poisoned");
+        conn.execute(
+            "UPDATE tasks SET queue_id = NULL WHERE queue_id = ?1",
+            params![id],
+        )?;
         conn.execute(
             "DELETE FROM queues WHERE id = ?1 AND is_builtin = 0",
             params![id],

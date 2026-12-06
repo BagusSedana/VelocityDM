@@ -1,6 +1,6 @@
 use crate::error::CoreError;
 use crate::file_writer::sanitize_filename;
-use crate::models::{RemoteFile, SegmentState, SegmentStatus};
+use crate::models::RemoteFile;
 use crate::packs::{DownloadPack, DownloadRequest, DownloadResult, ProgressReport};
 use crate::platform::find_binary;
 use async_trait::async_trait;
@@ -11,6 +11,9 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use url::Url;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MEDIA_SITE_HOSTS: &[&str] = &[
     "youtube.com",
@@ -46,6 +49,21 @@ impl YtDlpPack {
     }
 }
 
+fn append_safe_headers(cmd: &mut Command, headers: &BTreeMap<String, String>) {
+    for (k, v) in headers {
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty()
+            || val.is_empty()
+            || key.contains(['\r', '\n', ':'])
+            || val.contains(['\r', '\n'])
+        {
+            continue;
+        }
+        cmd.arg("--add-header").arg(format!("{key}:{val}"));
+    }
+}
+
 #[async_trait]
 impl DownloadPack for YtDlpPack {
     fn id(&self) -> &'static str {
@@ -74,16 +92,21 @@ impl DownloadPack for YtDlpPack {
     async fn probe(
         &self,
         url: &str,
-        _headers: &BTreeMap<String, String>,
+        headers: &BTreeMap<String, String>,
     ) -> Result<RemoteFile, CoreError> {
         let bin = self.resolve_ytdlp()?;
-        let out = Command::new(bin)
-            .args(["--dump-single-json", "--no-playlist", "--no-warnings", url])
+        let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
+        append_safe_headers(&mut cmd, headers);
+        cmd.arg("--")
+            .arg(url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .await?;
+            .kill_on_drop(true);
 
+        let out = cmd.output().await?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(CoreError::Other(format!("yt-dlp probe failed: {err}")));
@@ -119,19 +142,71 @@ impl DownloadPack for YtDlpPack {
 
         let bin = self.resolve_ytdlp()?;
         let mut cmd = Command::new(bin);
-        cmd.args(["--newline", "--no-playlist", "--no-warnings", "-o"])
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        cmd.args([
+            "--newline",
+            "--no-playlist",
+            "--no-warnings",
+            "--force-overwrites",
+            "--print",
+            "after_move:VDM_FINAL:%(filepath)s",
+            "--progress-template",
+            "download:VDM_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s",
+        ]);
+
+        if let Some(ext) = req
+            .target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+        {
+            if matches!(ext.as_str(), "mp4" | "mkv" | "webm") {
+                cmd.args(["--merge-output-format", &ext]);
+            }
+        }
+
+        let rate_limit = req.speed_limiter.effective_limit_bps();
+        if rate_limit > 0 {
+            cmd.args(["--limit-rate", &rate_limit.to_string()]);
+        }
+
+        append_safe_headers(&mut cmd, &req.headers);
+
+        cmd.arg("-o")
             .arg(&req.target_path)
+            .arg("--")
             .arg(&req.url)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = cmd.spawn()?;
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| CoreError::Other("failed to capture yt-dlp stdout".into()))?;
+        let stderr = child.stderr.take();
+        let stderr_handle = tokio::spawn(async move {
+            let mut buf = String::new();
+            if let Some(se) = stderr {
+                let mut reader = BufReader::new(se).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if buf.len() < 4096 {
+                        if !buf.is_empty() {
+                            buf.push('\n');
+                        }
+                        buf.push_str(&line);
+                    }
+                }
+            }
+            buf
+        });
+
         let mut lines = BufReader::new(stdout).lines();
         let mut cancel_rx = req.cancel_rx.clone();
+        let mut reported_final_path: Option<PathBuf> = None;
 
         loop {
             let line_opt = tokio::select! {
@@ -139,6 +214,7 @@ impl DownloadPack for YtDlpPack {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
                         return Err(CoreError::Cancelled);
                     }
                     continue;
@@ -146,50 +222,87 @@ impl DownloadPack for YtDlpPack {
                 l = lines.next_line() => l?,
             };
             let Some(line) = line_opt else { break };
-            if let Some(pct) = parse_ytdlp_percent(&line) {
-                let current = (pct * 10.0) as u64;
+            let trimmed = line.trim();
+
+            if let Some(path_str) = trimmed.strip_prefix("VDM_FINAL:") {
+                let p = path_str.trim();
+                if !p.is_empty() {
+                    reported_final_path = Some(PathBuf::from(p));
+                }
+                continue;
+            }
+
+            if let Some(report) = parse_structured_progress(trimmed) {
+                (req.on_progress)(report);
+            } else if parse_ytdlp_percent(trimmed).is_some() {
+                // Unknown byte size in fallback percentage output: never fabricate fake byte counts
                 (req.on_progress)(ProgressReport {
-                    downloaded_bytes: current,
-                    total_size: Some(1000),
+                    downloaded_bytes: 0,
+                    total_size: None,
                     speed_bps: 0,
                     eta_seconds: None,
                     supports_range: false,
-                    segments: vec![SegmentState {
-                        index: 0,
-                        start: 0,
-                        current,
-                        end: 999,
-                        status: SegmentStatus::Receiving,
-                        speed_bps: 0,
-                    }],
+                    segments: vec![],
                 });
             }
         }
 
-        let status = child.wait().await?;
+        let status = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(CoreError::Cancelled);
+                }
+                child.wait().await?
+            }
+            st = child.wait() => st?,
+        };
+        let stderr_text = stderr_handle.await.unwrap_or_default();
+
         if !status.success() {
-            return Err(CoreError::Other(format!(
-                "yt-dlp exited with status {status}"
-            )));
+            let detail = if stderr_text.trim().is_empty() {
+                format!("yt-dlp exited with status {status}")
+            } else {
+                format!("yt-dlp exited with status {status}: {}", stderr_text.trim())
+            };
+            return Err(CoreError::Other(detail));
         }
 
-        let final_size = std::fs::metadata(&req.target_path)
+        // Resolve the actual produced media file (handles container merges like .mp4 -> .mkv/.webm)
+        let actual_path = reported_final_path
+            .filter(|p| p.is_file() && std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 0)
+            .unwrap_or_else(|| req.target_path.clone());
+
+        let final_size = std::fs::metadata(&actual_path)
             .map(|m| m.len())
             .unwrap_or(0);
+        if final_size == 0 {
+            return Err(CoreError::Other(
+                "yt-dlp finished without producing a non-empty media file".to_string(),
+            ));
+        }
+
+        // Remove the unused 0-byte placeholder if yt-dlp wrote a merged file under another extension
+        let resolved_final_path = if actual_path != req.target_path {
+            if let Ok(md) = std::fs::metadata(&req.target_path) {
+                if md.len() == 0 {
+                    let _ = std::fs::remove_file(&req.target_path);
+                }
+            }
+            Some(actual_path)
+        } else {
+            None
+        };
+
         (req.on_progress)(ProgressReport {
             downloaded_bytes: final_size,
             total_size: Some(final_size),
             speed_bps: 0,
             eta_seconds: Some(0),
             supports_range: false,
-            segments: vec![SegmentState {
-                index: 0,
-                start: 0,
-                current: final_size,
-                end: final_size.saturating_sub(1),
-                status: SegmentStatus::Finished,
-                speed_bps: 0,
-            }],
+            segments: vec![],
         });
 
         Ok(DownloadResult {
@@ -197,8 +310,38 @@ impl DownloadPack for YtDlpPack {
             supports_range: false,
             etag: None,
             last_modified: None,
+            final_path: resolved_final_path,
         })
     }
+}
+
+fn parse_opt_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NA") || trimmed.eq_ignore_ascii_case("None") {
+        return None;
+    }
+    trimmed.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64)
+}
+
+fn parse_structured_progress(line: &str) -> Option<ProgressReport> {
+    let body = line.strip_prefix("VDM_PROG|")?;
+    let parts: Vec<&str> = body.split('|').collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let downloaded_bytes = parse_opt_u64(parts[0]).unwrap_or(0);
+    let total_size = parse_opt_u64(parts[1]).or_else(|| parse_opt_u64(parts[2]));
+    let speed_bps = parse_opt_u64(parts[3]).unwrap_or(0);
+    let eta_seconds = parse_opt_u64(parts[4]);
+
+    Some(ProgressReport {
+        downloaded_bytes,
+        total_size,
+        speed_bps,
+        eta_seconds,
+        supports_range: false,
+        segments: vec![],
+    })
 }
 
 pub fn parse_ytdlp_percent(line: &str) -> Option<f64> {

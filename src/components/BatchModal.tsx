@@ -1,18 +1,20 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { X, FolderOpen, ListPlus, Download, Clock } from "lucide-react";
+import { X, FolderOpen, ListPlus, Download, Clock, FileUp } from "lucide-react";
 import { expandBatchInput } from "@/utils/batch";
 import { useEngineStore } from "@/stores/useEngineStore";
 
 export function BatchModal({ onClose }: { onClose: () => void }) {
-  const { categories, queues, settings, addBatchTasks } = useEngineStore();
+  const { categories, queues, settings, addBatchTasks, startQueue } = useEngineStore();
 
   const [rawInput, setRawInput] = useState("");
   const [categoryId, setCategoryId] = useState("");
-  const [queueId, setQueueId] = useState("main");
+  const [queueId, setQueueId] = useState("");
   const [outputFolder, setOutputFolder] = useState(settings?.defaultFolder ?? "");
   const [connections, setConnections] = useState(settings?.defaultConnections ?? 8);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const expandedUrls = useMemo(() => expandBatchInput(rawInput), [rawInput]);
 
@@ -27,19 +29,42 @@ export function BatchModal({ onClose }: { onClose: () => void }) {
     }
   };
 
+  const handleImportTxt = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setRawInput((prev) => (prev.trim() ? `${prev.trim()}\n${text}` : text));
+    e.target.value = "";
+  };
+
   const handleSubmit = async (startImmediately: boolean) => {
     if (expandedUrls.length === 0) return;
     setSubmitting(true);
+    setSubmitError(null);
     try {
-      await addBatchTasks({
+      const useQueue = queueId.trim() || null;
+      // When a queue is selected and user clicks "Start all now", enqueue first then start the queue
+      // so the queue's max_concurrent cap is respected instead of launching all tasks concurrently.
+      const res = await addBatchTasks({
         urls: expandedUrls,
         outputFolder: outputFolder.trim() || null,
         categoryId: categoryId || null,
-        queueId: queueId || null,
+        queueId: useQueue,
         connections,
-        startImmediately,
+        startImmediately: startImmediately && !useQueue,
       });
+      if (startImmediately && useQueue && res.created.length > 0) {
+        await startQueue(useQueue);
+      }
+      if (res.created.length === 0 && res.failed.length > 0) {
+        setSubmitError(
+          `Failed to add ${res.failed.length} URL(s): ${res.failed[0].error}`,
+        );
+        return;
+      }
       onClose();
+    } catch (err) {
+      setSubmitError(String(err));
     } finally {
       setSubmitting(false);
     }
@@ -76,9 +101,27 @@ export function BatchModal({ onClose }: { onClose: () => void }) {
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4">
           <div>
-            <label className="mb-1 block text-[12px] font-medium text-[var(--text-secondary)]">
-              URLs or range patterns (supports [001-050] and [a-z], one per line)
-            </label>
+            <div className="mb-1 flex items-center justify-between">
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)]">
+                URLs or range patterns (supports [001-050] and [a-z], one per line)
+              </label>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11.5px] hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-strong)" }}
+              >
+                <FileUp size={12} />
+                Import .txt
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,text/plain"
+                className="hidden"
+                onChange={(e) => void handleImportTxt(e)}
+              />
+            </div>
             <textarea
               rows={5}
               value={rawInput}
@@ -215,6 +258,19 @@ export function BatchModal({ onClose }: { onClose: () => void }) {
               )}
             </div>
           </div>
+
+          {submitError && (
+            <div
+              className="rounded-md border px-3 py-2 text-[12px]"
+              style={{
+                borderColor: "var(--crimson)",
+                color: "var(--crimson)",
+                backgroundColor: "rgba(220, 38, 38, 0.1)",
+              }}
+            >
+              {submitError}
+            </div>
+          )}
         </div>
 
         <div

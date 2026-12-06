@@ -5,6 +5,9 @@ let sniffedItems: SniffedMedia[] = [];
 let showOverlay = true;
 let activeVideo: HTMLVideoElement | null = null;
 let dropdownOpen = false;
+let statusMessage: string | null = null;
+let lastRenderSignature = "";
+let observer: MutationObserver | null = null;
 
 function formatSize(bytes: number | null): string {
   if (!bytes || bytes <= 0) return "";
@@ -25,8 +28,19 @@ function getOrCreateOverlay(): HTMLDivElement {
     fontFamily: '"Segoe UI", system-ui, sans-serif',
     fontSize: "12px",
   });
-  document.documentElement.appendChild(root);
+  runWithoutObserving(() => {
+    document.documentElement.appendChild(root!);
+  });
   return root;
+}
+
+function runWithoutObserving(fn: () => void) {
+  observer?.disconnect();
+  try {
+    fn();
+  } finally {
+    observer?.observe(document.documentElement, { childList: true, subtree: true });
+  }
 }
 
 function collectCandidateUrls(video: HTMLVideoElement): SniffedMedia[] {
@@ -52,10 +66,47 @@ function collectCandidateUrls(video: HTMLVideoElement): SniffedMedia[] {
   return Array.from(map.values());
 }
 
-function renderOverlay() {
+function positionOverlayOnly() {
+  const root = document.getElementById(OVERLAY_ID) as HTMLDivElement | null;
+  if (!root || !showOverlay || !activeVideo) return;
+  const rect = activeVideo.getBoundingClientRect();
+  if (rect.width < 180 || rect.height < 120 || rect.bottom < 0 || rect.top > window.innerHeight) {
+    root.style.display = "none";
+    return;
+  }
+  if (lastRenderSignature) {
+    root.style.display = "block";
+    root.style.top = `${Math.max(8, rect.top + 8)}px`;
+    root.style.left = `${Math.min(window.innerWidth - 190, Math.max(8, rect.right - 180))}px`;
+  }
+}
+
+async function sendMediaToDesktop(item: SniffedMedia) {
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      kind: "downloadMedia",
+      url: item.url,
+      filename: item.filename,
+      size: item.size,
+      pageUrl: window.location.href,
+    })) as { ok?: boolean; error?: string } | undefined;
+
+    statusMessage = res?.ok ? "Sent to VelocityDM" : (res?.error ?? "Not connected");
+  } catch {
+    statusMessage = "VelocityDM offline";
+  }
+  renderOverlay(true);
+  setTimeout(() => {
+    statusMessage = null;
+    renderOverlay(true);
+  }, 1800);
+}
+
+function renderOverlay(force = false) {
   const root = getOrCreateOverlay();
   if (!showOverlay || !activeVideo) {
     root.style.display = "none";
+    lastRenderSignature = "";
     return;
   }
 
@@ -68,6 +119,7 @@ function renderOverlay() {
   const candidates = collectCandidateUrls(activeVideo);
   if (candidates.length === 0) {
     root.style.display = "none";
+    lastRenderSignature = "";
     return;
   }
 
@@ -75,94 +127,86 @@ function renderOverlay() {
   root.style.top = `${Math.max(8, rect.top + 8)}px`;
   root.style.left = `${Math.min(window.innerWidth - 190, Math.max(8, rect.right - 180))}px`;
 
-  root.innerHTML = "";
-  const btn = document.createElement("button");
-  btn.textContent = `Download video (${candidates.length})`;
-  Object.assign(btn.style, {
-    background: "#1d4ed8",
-    color: "#ffffff",
-    border: "1px solid rgba(255,255,255,0.22)",
-    borderRadius: "6px",
-    padding: "5px 10px",
-    cursor: "pointer",
-    fontWeight: "600",
-    fontSize: "12px",
-    boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
-  });
+  const signature = `${candidates.map((c) => c.url).join("|")}#${dropdownOpen}#${statusMessage ?? ""}`;
+  if (!force && signature === lastRenderSignature) {
+    return;
+  }
+  lastRenderSignature = signature;
 
-  btn.onclick = (e) => {
-    e.stopPropagation();
-    if (candidates.length === 1) {
-      const target = candidates[0];
-      void chrome.runtime.sendMessage({
-        kind: "downloadMedia",
-        url: target.url,
-        filename: target.filename,
-        size: target.size,
-        pageUrl: window.location.href,
-      });
-      btn.textContent = "Sent to VelocityDM";
-      setTimeout(() => renderOverlay(), 1500);
-    } else {
-      dropdownOpen = !dropdownOpen;
-      renderOverlay();
-    }
-  };
-  root.appendChild(btn);
-
-  if (dropdownOpen && candidates.length > 1) {
-    const menu = document.createElement("div");
-    Object.assign(menu.style, {
-      marginTop: "4px",
-      background: "#151c24",
-      color: "#e6edf3",
-      border: "1px solid #324256",
+  runWithoutObserving(() => {
+    root.innerHTML = "";
+    const btn = document.createElement("button");
+    btn.textContent = statusMessage ?? `Download video (${candidates.length})`;
+    Object.assign(btn.style, {
+      background: statusMessage && statusMessage !== "Sent to VelocityDM" ? "#b91c1c" : "#1d4ed8",
+      color: "#ffffff",
+      border: "1px solid rgba(255,255,255,0.22)",
       borderRadius: "6px",
-      padding: "4px",
-      minWidth: "220px",
-      maxHeight: "200px",
-      overflowY: "auto",
-      boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
+      padding: "5px 10px",
+      cursor: "pointer",
+      fontWeight: "600",
+      fontSize: "12px",
+      boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
     });
 
-    for (const item of candidates) {
-      const row = document.createElement("button");
-      const badge = item.kind.toUpperCase();
-      const sz = formatSize(item.size);
-      row.textContent = `[${badge}] ${item.filename}${sz ? ` (${sz})` : ""}`;
-      Object.assign(row.style, {
-        display: "block",
-        width: "100%",
-        textAlign: "left",
-        background: "transparent",
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      if (candidates.length === 1) {
+        void sendMediaToDesktop(candidates[0]);
+      } else {
+        dropdownOpen = !dropdownOpen;
+        renderOverlay(true);
+      }
+    };
+    root.appendChild(btn);
+
+    if (dropdownOpen && candidates.length > 1) {
+      const menu = document.createElement("div");
+      Object.assign(menu.style, {
+        marginTop: "4px",
+        background: "#151c24",
         color: "#e6edf3",
-        border: "none",
-        borderRadius: "4px",
-        padding: "5px 8px",
-        cursor: "pointer",
-        fontSize: "11.5px",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
+        border: "1px solid #324256",
+        borderRadius: "6px",
+        padding: "4px",
+        minWidth: "220px",
+        maxHeight: "200px",
+        overflowY: "auto",
+        boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
       });
-      row.onmouseenter = () => (row.style.background = "#212c3a");
-      row.onmouseleave = () => (row.style.background = "transparent");
-      row.onclick = (e) => {
-        e.stopPropagation();
-        dropdownOpen = false;
-        void chrome.runtime.sendMessage({
-          kind: "downloadMedia",
-          url: item.url,
-          filename: item.filename,
-          size: item.size,
-          pageUrl: window.location.href,
+
+      for (const item of candidates) {
+        const row = document.createElement("button");
+        const badge = item.kind.toUpperCase();
+        const sz = formatSize(item.size);
+        row.textContent = `[${badge}] ${item.filename}${sz ? ` (${sz})` : ""}`;
+        Object.assign(row.style, {
+          display: "block",
+          width: "100%",
+          textAlign: "left",
+          background: "transparent",
+          color: "#e6edf3",
+          border: "none",
+          borderRadius: "4px",
+          padding: "5px 8px",
+          cursor: "pointer",
+          fontSize: "11.5px",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
         });
-        renderOverlay();
-      };
-      menu.appendChild(row);
+        row.onmouseenter = () => (row.style.background = "#212c3a");
+        row.onmouseleave = () => (row.style.background = "transparent");
+        row.onclick = (e) => {
+          e.stopPropagation();
+          dropdownOpen = false;
+          void sendMediaToDesktop(item);
+        };
+        menu.appendChild(row);
+      }
+      root.appendChild(menu);
     }
-    root.appendChild(menu);
-  }
+  });
 }
 
 function scanVideos() {
@@ -174,11 +218,19 @@ function scanVideos() {
   renderOverlay();
 }
 
-// Alt-click bypass for links (matches IDM Alt shortcut)
+// Alt-click bypass for links: active only while Alt is held (cleared on keyup/blur + 4s TTL)
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Alt") {
+  if (e.key === "Alt" && !e.repeat) {
     void chrome.runtime.sendMessage({ kind: "skipNextDownload" }).catch(() => {});
   }
+});
+window.addEventListener("keyup", (e) => {
+  if (e.key === "Alt") {
+    void chrome.runtime.sendMessage({ kind: "clearSkipDownload" }).catch(() => {});
+  }
+});
+window.addEventListener("blur", () => {
+  void chrome.runtime.sendMessage({ kind: "clearSkipDownload" }).catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((msg) => {
@@ -199,7 +251,13 @@ void chrome.runtime
   })
   .catch(() => {});
 
-const observer = new MutationObserver(() => scanVideos());
+observer = new MutationObserver((mutations) => {
+  const root = document.getElementById(OVERLAY_ID);
+  if (root && mutations.every((m) => m.target === root || root.contains(m.target))) {
+    return;
+  }
+  scanVideos();
+});
 observer.observe(document.documentElement, { childList: true, subtree: true });
-window.addEventListener("scroll", renderOverlay, { passive: true });
-window.addEventListener("resize", renderOverlay, { passive: true });
+window.addEventListener("scroll", positionOverlayOnly, { passive: true });
+window.addEventListener("resize", positionOverlayOnly, { passive: true });

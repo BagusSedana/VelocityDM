@@ -5,8 +5,9 @@ use crate::models::AddTaskOptions;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -14,6 +15,57 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 
 pub const CANDIDATE_BRIDGE_PORTS: &[u16] = &[17320, 17321, 17322, 17323, 17324];
+const MAX_PAIR_FAILURES: u32 = 5;
+const PAIR_LOCKOUT_DURATION: Duration = Duration::from_secs(60);
+
+struct PairRateState {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl PairRateState {
+    fn new() -> Self {
+        Self {
+            failures: 0,
+            locked_until: None,
+        }
+    }
+
+    fn check_locked(&mut self) -> Option<u64> {
+        if let Some(until) = self.locked_until {
+            let now = Instant::now();
+            if now < until {
+                return Some((until - now).as_secs().max(1));
+            }
+            self.locked_until = None;
+            self.failures = 0;
+        }
+        None
+    }
+
+    fn record_failure(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= MAX_PAIR_FAILURES {
+            self.locked_until = Some(Instant::now() + PAIR_LOCKOUT_DURATION);
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+        self.locked_until = None;
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= ba ^ bb;
+    }
+    diff == 0
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -90,13 +142,19 @@ enum ServerMsg {
     #[serde(rename_all = "camelCase")]
     TaskSnapshot { tasks: Vec<TaskSummary> },
     #[serde(rename_all = "camelCase")]
+    RelinkMode {
+        task_id: Option<String>,
+        referer_url: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
     Error { code: String, message: String },
 }
 
 pub struct BrowserBridgeService {
     port: u16,
     connected_clients: Arc<AtomicUsize>,
-    relink_task_id: Arc<Mutex<Option<String>>>,
+    stopped: Arc<AtomicBool>,
+    relink_tx: watch::Sender<Option<String>>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -115,13 +173,16 @@ impl BrowserBridgeService {
         let actual_port = listener.local_addr()?.port();
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (relink_tx, relink_rx) = watch::channel(None::<String>);
         let connected_clients = Arc::new(AtomicUsize::new(0));
-        let relink_task_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let pair_rate = Arc::new(Mutex::new(PairRateState::new()));
 
         let svc = Arc::new(Self {
             port: actual_port,
             connected_clients: Arc::clone(&connected_clients),
-            relink_task_id: Arc::clone(&relink_task_id),
+            stopped: Arc::clone(&stopped),
+            relink_tx: relink_tx.clone(),
             stop_tx,
         });
 
@@ -129,7 +190,10 @@ impl BrowserBridgeService {
 
         let eng_accept = Arc::clone(&engine);
         let clients_accept = Arc::clone(&connected_clients);
-        let relink_accept = Arc::clone(&relink_task_id);
+        let stopped_accept = Arc::clone(&stopped);
+        let relink_tx_accept = relink_tx;
+        let relink_rx_accept = relink_rx;
+        let pair_rate_accept = pair_rate;
 
         tokio::spawn(async move {
             loop {
@@ -143,14 +207,29 @@ impl BrowserBridgeService {
                         let Ok((stream, _peer)) = accepted else { continue };
                         let eng = Arc::clone(&eng_accept);
                         let clients = Arc::clone(&clients_accept);
-                        let relink = Arc::clone(&relink_accept);
+                        let stp = Arc::clone(&stopped_accept);
+                        let rtx = relink_tx_accept.clone();
+                        let rrx = relink_rx_accept.clone();
+                        let rate = Arc::clone(&pair_rate_accept);
                         let crx = stop_rx.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, eng, actual_port, clients, relink, crx).await;
+                            handle_connection(
+                                stream,
+                                eng,
+                                actual_port,
+                                clients,
+                                stp,
+                                rtx,
+                                rrx,
+                                rate,
+                                crx,
+                            )
+                            .await;
                         });
                     }
                 }
             }
+            stopped_accept.store(true, Ordering::SeqCst);
             eng_accept.emit_bridge_status(None, 0);
         });
 
@@ -166,18 +245,18 @@ impl BrowserBridgeService {
     }
 
     pub fn set_relink_task(&self, task_id: Option<String>) {
-        let mut g = self.relink_task_id.lock().expect("relink lock poisoned");
-        *g = task_id;
+        let _ = self.relink_tx.send(task_id);
     }
 
     pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
         let _ = self.stop_tx.send(true);
     }
 }
 
 fn is_allowed_origin(origin: Option<&str>) -> bool {
     match origin {
-        None => true, // Native / local CLI client without browser Origin header
+        None => true, // Local native / CLI test client without browser Origin header
         Some(o) => {
             let lower = o.to_ascii_lowercase();
             lower.starts_with("chrome-extension://")
@@ -187,12 +266,16 @@ fn is_allowed_origin(origin: Option<&str>) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: TcpStream,
     engine: Arc<Engine>,
     port: u16,
     clients: Arc<AtomicUsize>,
-    relink_task_id: Arc<Mutex<Option<String>>>,
+    stopped: Arc<AtomicBool>,
+    relink_tx: watch::Sender<Option<String>>,
+    mut relink_rx: watch::Receiver<Option<String>>,
+    pair_rate: Arc<Mutex<PairRateState>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let ws_res = tokio_tungstenite::accept_hdr_async(
@@ -214,7 +297,9 @@ async fn handle_connection(
     };
 
     let count = clients.fetch_add(1, Ordering::SeqCst) + 1;
-    engine.emit_bridge_status(Some(port), count);
+    if !stopped.load(Ordering::SeqCst) {
+        engine.emit_bridge_status(Some(port), count);
+    }
 
     let mut is_authenticated = false;
     let mut subscribed = false;
@@ -227,6 +312,20 @@ async fn handle_connection(
                     break;
                 }
             }
+            changed = relink_rx.changed(), if is_authenticated => {
+                if changed.is_err() {
+                    break;
+                }
+                let tid = relink_rx.borrow().clone();
+                let referer = tid
+                    .as_deref()
+                    .and_then(|id| engine.get_task(id).ok().flatten())
+                    .and_then(|t| t.referer_url);
+                let _ = send_json(&mut ws, &ServerMsg::RelinkMode {
+                    task_id: tid,
+                    referer_url: referer,
+                }).await;
+            }
             ev = event_rx.recv(), if subscribed && is_authenticated => {
                 match ev {
                     Ok(EngineEvent::TaskAdded { .. })
@@ -237,6 +336,7 @@ async fn handle_connection(
                     | Ok(EngineEvent::TaskProgress { .. }) => {
                         let _ = send_snapshot(&mut ws, &engine).await;
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     _ => {}
                 }
             }
@@ -267,11 +367,14 @@ async fn handle_connection(
                     ClientMsg::Hello { token, .. } => {
                         let settings = engine.get_settings().unwrap_or_default();
                         if let Some(tok) = token {
-                            if !tok.is_empty() && tok == settings.bridge_token {
+                            if !tok.is_empty()
+                                && !settings.bridge_token.is_empty()
+                                && ct_eq(tok.as_bytes(), settings.bridge_token.as_bytes())
+                            {
                                 is_authenticated = true;
                             }
                         }
-                        let active_relink = relink_task_id.lock().expect("relink lock").clone();
+                        let active_relink = relink_rx.borrow().clone();
                         let _ = send_json(&mut ws, &ServerMsg::HelloAck {
                             protocol_version: 1,
                             app_version: crate::version().to_string(),
@@ -280,8 +383,29 @@ async fn handle_connection(
                         }).await;
                     }
                     ClientMsg::PairRequest { code } => {
+                        let locked_secs = {
+                            let mut rate = pair_rate.lock().expect("pair rate lock poisoned");
+                            rate.check_locked()
+                        };
+                        if let Some(secs) = locked_secs {
+                            let _ = send_json(&mut ws, &ServerMsg::PairResult {
+                                ok: false,
+                                token: None,
+                                error: Some(format!(
+                                    "Too many failed pairing attempts. Try again in {secs}s."
+                                )),
+                            }).await;
+                            continue;
+                        }
+
                         let settings = engine.get_settings().unwrap_or_default();
-                        if code.trim().eq_ignore_ascii_case(settings.pairing_code.trim()) {
+                        let supplied = code.trim().to_ascii_uppercase();
+                        let expected = settings.pairing_code.trim().to_ascii_uppercase();
+                        if !expected.is_empty() && ct_eq(supplied.as_bytes(), expected.as_bytes()) {
+                            {
+                                let mut rate = pair_rate.lock().expect("pair rate lock poisoned");
+                                rate.record_success();
+                            }
                             is_authenticated = true;
                             let _ = send_json(&mut ws, &ServerMsg::PairResult {
                                 ok: true,
@@ -289,6 +413,10 @@ async fn handle_connection(
                                 error: None,
                             }).await;
                         } else {
+                            {
+                                let mut rate = pair_rate.lock().expect("pair rate lock poisoned");
+                                rate.record_failure();
+                            }
                             let _ = send_json(&mut ws, &ServerMsg::PairResult {
                                 ok: false,
                                 token: None,
@@ -335,7 +463,10 @@ async fn handle_connection(
                             let _ = send_unauth(&mut ws).await;
                             continue;
                         }
-                        let tid = task_id.or_else(|| relink_task_id.lock().expect("relink lock").take());
+                        let server_tid = relink_rx.borrow().clone();
+                        // Always clear server relink mode on capture so subsequent downloads are not hijacked
+                        let _ = relink_tx.send(None);
+                        let tid = task_id.or(server_tid);
                         if let Some(id) = tid {
                             match engine.relink_task(&id, &url, headers).await {
                                 Ok(t) => {
@@ -354,6 +485,11 @@ async fn handle_connection(
                                     }).await;
                                 }
                             }
+                        } else {
+                            let _ = send_json(&mut ws, &ServerMsg::Error {
+                                code: "no_relink_target".to_string(),
+                                message: "No task is awaiting relink capture".to_string(),
+                            }).await;
                         }
                     }
                     ClientMsg::TaskAction { task_id, action } => {
@@ -375,7 +511,9 @@ async fn handle_connection(
     }
 
     let remaining = clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
-    engine.emit_bridge_status(Some(port), remaining);
+    if !stopped.load(Ordering::SeqCst) {
+        engine.emit_bridge_status(Some(port), remaining);
+    }
 }
 
 async fn send_json(

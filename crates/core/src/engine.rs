@@ -114,6 +114,12 @@ impl Engine {
         });
     }
 
+    pub fn set_relink_capture_task(&self, task_id: Option<String>) {
+        if let Some(b) = self.bridge.lock().expect("bridge lock").as_ref() {
+            b.set_relink_task(task_id);
+        }
+    }
+
     pub fn get_bridge_status(&self) -> (Option<u16>, usize) {
         *self.bridge_status.lock().expect("bridge status lock")
     }
@@ -211,8 +217,8 @@ impl Engine {
         self.queue_service.upsert_queue(queue)
     }
 
-    pub fn delete_queue(&self, id: &str) -> Result<(), CoreError> {
-        self.queue_service.delete_queue(id)
+    pub async fn delete_queue(&self, id: &str) -> Result<(), CoreError> {
+        self.queue_service.delete_queue(id).await
     }
 
     pub async fn start_queue(&self, queue_id: &str) -> Result<(), CoreError> {
@@ -242,8 +248,23 @@ impl Engine {
         self.task_service.get_settings()
     }
 
-    pub fn save_settings(&self, settings: AppSettings) -> Result<(), CoreError> {
-        self.task_service.save_settings(settings)
+    pub async fn save_settings(self: &Arc<Self>, settings: AppSettings) -> Result<(), CoreError> {
+        let want_bridge = settings.browser_bridge_enabled;
+        self.task_service.save_settings(settings)?;
+
+        if want_bridge {
+            let has_bridge = self.bridge.lock().expect("bridge lock").is_some();
+            if !has_bridge {
+                if let Ok(b) =
+                    BrowserBridgeService::start(Arc::clone(self), CANDIDATE_BRIDGE_PORTS).await
+                {
+                    *self.bridge.lock().expect("bridge lock") = Some(b);
+                }
+            }
+        } else if let Some(b) = self.bridge.lock().expect("bridge lock").take() {
+            b.stop();
+        }
+        Ok(())
     }
 
     pub async fn shutdown(&self) {

@@ -39,7 +39,7 @@ export function DropBasketWindow() {
       }}
       onDragLeave={() => setDragOver(false)}
       onDrop={handleDrop}
-      className="flex h-screen flex-col justify-between rounded-lg border p-2.5 select-none"
+      className="flex h-screen flex-col justify-between border p-2.5 select-none"
       style={{
         backgroundColor: dragOver ? "var(--accent-soft)" : "var(--bg-surface)",
         borderColor: dragOver ? "var(--accent)" : "var(--border-strong)",

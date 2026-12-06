@@ -50,7 +50,10 @@ impl MockServer {
             .route("/disposition", any(serve_disposition))
             .route("/hls/master.m3u8", any(serve_hls_master))
             .route("/hls/high.m3u8", any(serve_hls_media))
+            .route("/hls/encrypted.m3u8", any(serve_hls_encrypted))
+            .route("/hls/slow.m3u8", any(serve_hls_slow_media))
             .route("/hls/seg/{idx}", any(serve_hls_segment))
+            .route("/hls/slow-seg/{idx}", any(serve_hls_slow_segment))
             .with_state(state.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -428,5 +431,63 @@ async fn serve_hls_segment(AxumPath(idx): AxumPath<u8>) -> Response {
         .header(header::CONTENT_TYPE, "video/mp2t")
         .header(header::CONTENT_LENGTH, data.len().to_string())
         .body(Body::from(data))
+        .unwrap()
+}
+
+async fn serve_hls_encrypted() -> Response {
+    let body = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:6
+#EXT-X-KEY:METHOD=AES-128,URI=\"https://example.com/key.bin\"
+#EXTINF:6.0,
+seg/0
+#EXT-X-ENDLIST
+";
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn serve_hls_slow_media() -> Response {
+    let body = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:6
+#EXTINF:6.0,
+slow-seg/0
+#EXTINF:6.0,
+slow-seg/1
+#EXTINF:6.0,
+slow-seg/2
+#EXTINF:6.0,
+slow-seg/3
+#EXT-X-ENDLIST
+";
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn serve_hls_slow_segment(AxumPath(idx): AxumPath<u8>) -> Response {
+    let data = generate_pattern(64 * 1024, idx + 20);
+    let chunks: Vec<Bytes> = data
+        .chunks(16 * 1024)
+        .map(|c| Bytes::copy_from_slice(c))
+        .collect();
+    let s = stream::unfold(chunks.into_iter(), |mut iter| async move {
+        let next = iter.next()?;
+        sleep(Duration::from_millis(80)).await;
+        Some((Ok::<Bytes, std::io::Error>(next), iter))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp2t")
+        .header(header::CONTENT_LENGTH, data.len().to_string())
+        .body(Body::from_stream(s))
         .unwrap()
 }

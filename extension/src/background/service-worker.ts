@@ -8,7 +8,11 @@ import {
   type ExtensionSettings,
   type SniffedMedia,
 } from "../shared/protocol";
-import { classifyMediaResponse, TabMediaStore } from "./media-sniffer";
+import {
+  classifyMediaResponse,
+  extractDownloadExtension,
+  TabMediaStore,
+} from "./media-sniffer";
 
 const EXTENSION_VERSION = "0.1.0";
 const mediaStore = new TabMediaStore();
@@ -19,7 +23,41 @@ let connectedPort: number | null = null;
 let isAuthenticated = false;
 let relinkTaskId: string | null = null;
 let desktopTasks: DesktopTaskSummary[] = [];
-let skipNextDownload = false;
+let skipUntilMs = 0;
+let sessionHydrated = false;
+let connectInFlight: Promise<void> | null = null;
+
+let pendingHelloResolve: (() => void) | null = null;
+const pendingTaskWaiters: Array<(res: { ok: boolean; taskId?: string; error?: string }) => void> = [];
+
+async function hydrateSessionState(): Promise<void> {
+  if (sessionHydrated) return;
+  sessionHydrated = true;
+  try {
+    const stored = await chrome.storage.session.get(["vdmMedia", "vdmRelinkTaskId"]);
+    if (stored.vdmMedia) {
+      mediaStore.hydrate(stored.vdmMedia as Record<string, SniffedMedia[]>);
+    }
+    if (typeof stored.vdmRelinkTaskId === "string") {
+      relinkTaskId = stored.vdmRelinkTaskId;
+    }
+  } catch {
+    // storage.session may be unavailable in older/non-standard environments
+  }
+}
+
+function persistMediaSession(): void {
+  void chrome.storage.session
+    .set({ vdmMedia: mediaStore.serialize() })
+    .catch(() => {});
+}
+
+function setRelinkTaskId(next: string | null): void {
+  relinkTaskId = next;
+  void chrome.storage.session
+    .set({ vdmRelinkTaskId: next })
+    .catch(() => {});
+}
 
 async function loadSettings(): Promise<ExtensionSettings> {
   const stored = await chrome.storage.local.get("vdmSettings");
@@ -37,6 +75,30 @@ function sendBridge(msg: BridgeClientMessage): boolean {
   if (!ws || ws.readyState !== WebSocket.OPEN) return false;
   ws.send(JSON.stringify(msg));
   return true;
+}
+
+function sendBridgeAndAwaitResult(
+  msg: BridgeClientMessage,
+  timeoutMs = 3500,
+): Promise<{ ok: boolean; taskId?: string; error?: string }> {
+  if (!sendBridge(msg)) {
+    return Promise.resolve({ ok: false, error: "Desktop app is not connected" });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: { ok: boolean; taskId?: string; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      const idx = pendingTaskWaiters.indexOf(finish);
+      if (idx >= 0) pendingTaskWaiters.splice(idx, 1);
+      finish({ ok: false, error: "Timed out waiting for VelocityDM desktop response" });
+    }, timeoutMs);
+    pendingTaskWaiters.push(finish);
+  });
 }
 
 async function collectCookiesHeader(url: string): Promise<string> {
@@ -80,18 +142,29 @@ function updateBadge() {
 }
 
 async function connectToDesktop(): Promise<void> {
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+  if (ws && ws.readyState === WebSocket.OPEN && connectedPort !== null) {
     return;
   }
-  await loadSettings();
+  if (connectInFlight) return connectInFlight;
 
-  for (const port of CANDIDATE_PORTS) {
-    const ok = await tryPort(port);
-    if (ok) return;
-  }
-  connectedPort = null;
-  isAuthenticated = false;
-  updateBadge();
+  connectInFlight = (async () => {
+    try {
+      await hydrateSessionState();
+      await loadSettings();
+
+      for (const port of CANDIDATE_PORTS) {
+        const ok = await tryPort(port);
+        if (ok) return;
+      }
+      connectedPort = null;
+      isAuthenticated = false;
+      updateBadge();
+    } finally {
+      connectInFlight = null;
+    }
+  })();
+
+  return connectInFlight;
 }
 
 function tryPort(port: number): Promise<boolean> {
@@ -102,6 +175,7 @@ function tryPort(port: number): Promise<boolean> {
     const timeout = setTimeout(() => {
       if (!settled) {
         settled = true;
+        pendingHelloResolve = null;
         try {
           socket.close();
         } catch {
@@ -109,21 +183,26 @@ function tryPort(port: number): Promise<boolean> {
         }
         resolve(false);
       }
-    }, 900);
+    }, 1200);
 
     socket.onopen = () => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
       ws = socket;
       connectedPort = port;
+      // Wait for helloAck so auth state is known before callers inspect isAuthenticated
+      pendingHelloResolve = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeout);
+          resolve(true);
+        }
+      };
       sendBridge({
         type: "hello",
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
         extensionVersion: EXTENSION_VERSION,
         token: settings.authToken,
       });
-      resolve(true);
     };
 
     socket.onmessage = (ev) => {
@@ -139,6 +218,7 @@ function tryPort(port: number): Promise<boolean> {
       if (!settled) {
         settled = true;
         clearTimeout(timeout);
+        pendingHelloResolve = null;
         resolve(false);
       }
     };
@@ -148,7 +228,10 @@ function tryPort(port: number): Promise<boolean> {
         ws = null;
         connectedPort = null;
         isAuthenticated = false;
-        relinkTaskId = null;
+        setRelinkTaskId(null);
+        while (pendingTaskWaiters.length > 0) {
+          pendingTaskWaiters.shift()?.({ ok: false, error: "Bridge disconnected" });
+        }
         updateBadge();
       }
     };
@@ -157,14 +240,18 @@ function tryPort(port: number): Promise<boolean> {
 
 function handleServerMessage(msg: BridgeServerMessage) {
   switch (msg.type) {
-    case "helloAck":
+    case "helloAck": {
       isAuthenticated = msg.authenticated;
-      relinkTaskId = msg.relinkTaskId;
+      setRelinkTaskId(msg.relinkTaskId);
       if (isAuthenticated) {
         sendBridge({ type: "subscribeTasks" });
       }
       updateBadge();
+      const cb = pendingHelloResolve;
+      pendingHelloResolve = null;
+      cb?.();
       break;
+    }
     case "pairResult":
       if (msg.ok && msg.token) {
         isAuthenticated = true;
@@ -175,12 +262,22 @@ function handleServerMessage(msg: BridgeServerMessage) {
       }
       void chrome.runtime.sendMessage({ kind: "pairResult", ...msg }).catch(() => {});
       break;
+    case "createTaskResult": {
+      const waiter = pendingTaskWaiters.shift();
+      waiter?.({ ok: msg.ok, taskId: msg.taskId, error: msg.error });
+      break;
+    }
+    case "error": {
+      const waiter = pendingTaskWaiters.shift();
+      waiter?.({ ok: false, error: msg.message || msg.code });
+      break;
+    }
     case "taskSnapshot":
       desktopTasks = msg.tasks;
       updateBadge();
       break;
     case "relinkMode":
-      relinkTaskId = msg.taskId;
+      setRelinkTaskId(msg.taskId);
       break;
     default:
       break;
@@ -188,8 +285,11 @@ function handleServerMessage(msg: BridgeServerMessage) {
 }
 
 function shouldInterceptDownload(item: chrome.downloads.DownloadItem): boolean {
-  if (!settings.enabled || !connectedPort || !isAuthenticated || skipNextDownload) {
-    skipNextDownload = false;
+  if (!settings.enabled || !connectedPort || !isAuthenticated) {
+    return false;
+  }
+  if (Date.now() < skipUntilMs) {
+    skipUntilMs = 0;
     return false;
   }
   const url = item.finalUrl || item.url;
@@ -210,50 +310,68 @@ function shouldInterceptDownload(item: chrome.downloads.DownloadItem): boolean {
     return false;
   }
 
-  const candidateName = item.filename || url.split("?")[0];
-  const ext = candidateName.includes(".")
-    ? candidateName.split(".").pop()!.toLowerCase()
-    : "";
+  const ext = extractDownloadExtension(item.filename, url);
   if (ext && settings.interceptExtensions.length > 0) {
     return settings.interceptExtensions.includes(ext);
   }
   return item.fileSize >= settings.minFileSizeBytes;
 }
 
-// Intercept browser downloads
-chrome.downloads.onCreated.addListener((item) => {
-  if (!shouldInterceptDownload(item)) return;
-  const url = item.finalUrl || item.url;
-
+// Intercept browser downloads in onDeterminingFilename so Content-Disposition filename & size are known
+// and MV3 service-worker wake-up can cleanly load settings & reconnect before deciding.
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   void (async () => {
-    const headers = await buildForwardHeaders(url, item.referrer || undefined);
-    const ok = relinkTaskId
-      ? sendBridge({
-          type: "relinkCapture",
-          taskId: relinkTaskId,
-          url,
-          refererUrl: item.referrer || undefined,
-          headers,
-        })
-      : sendBridge({
-          type: "createTask",
-          url,
-          filename: item.filename ? item.filename.split(/[\\/]/).pop() : undefined,
-          refererUrl: item.referrer || undefined,
-          headers,
-          fileSize: item.fileSize > 0 ? item.fileSize : undefined,
-          source: "download",
-        });
+    try {
+      await connectToDesktop();
+      if (!shouldInterceptDownload(item)) {
+        suggest();
+        return;
+      }
 
-    if (ok) {
+      const url = item.finalUrl || item.url;
+      const headers = await buildForwardHeaders(url, item.referrer || undefined);
+      const activeRelink = relinkTaskId;
+      if (activeRelink) {
+        // Clear immediately so subsequent downloads are never hijacked
+        setRelinkTaskId(null);
+      }
+
+      const res = activeRelink
+        ? await sendBridgeAndAwaitResult({
+            type: "relinkCapture",
+            taskId: activeRelink,
+            url,
+            refererUrl: item.referrer || undefined,
+            headers,
+          })
+        : await sendBridgeAndAwaitResult({
+            type: "createTask",
+            url,
+            filename: item.filename ? item.filename.split(/[\\/]/).pop() : undefined,
+            refererUrl: item.referrer || undefined,
+            headers,
+            fileSize: item.fileSize > 0 ? item.fileSize : undefined,
+            source: "download",
+          });
+
+      suggest();
+      if (res.ok) {
+        try {
+          await chrome.downloads.cancel(item.id);
+          await chrome.downloads.erase({ id: item.id });
+        } catch {
+          // already cancelled or erased
+        }
+      }
+    } catch {
       try {
-        await chrome.downloads.cancel(item.id);
-        await chrome.downloads.erase({ id: item.id });
+        suggest();
       } catch {
-        // already finished or erased
+        // suggest already invoked
       }
     }
   })();
+  return true;
 });
 
 // Media Sniffer via webRequest
@@ -276,42 +394,55 @@ chrome.webRequest.onResponseStarted.addListener(
     const classified = classifyMediaResponse(details.url, contentType, contentLength);
     if (!classified) return;
 
-    void chrome.tabs.get(details.tabId).then((tab) => {
-      const item: SniffedMedia = {
-        id: `${details.tabId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        url: details.url,
-        filename: classified.filename,
-        contentType: contentType ?? "",
-        size: contentLength,
-        kind: classified.kind,
-        tabId: details.tabId,
-        pageUrl: tab.url ?? "",
-        pageTitle: tab.title ?? "",
-        detectedAt: Date.now(),
-      };
-      const updated = mediaStore.record(item);
-      void chrome.tabs
-        .sendMessage(details.tabId, { kind: "mediaUpdated", items: updated })
-        .catch(() => {});
-    }).catch(() => {});
+    void (async () => {
+      await hydrateSessionState();
+      try {
+        const tab = await chrome.tabs.get(details.tabId);
+        const item: SniffedMedia = {
+          id: `${details.tabId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          url: details.url,
+          filename: classified.filename,
+          contentType: contentType ?? "",
+          size: contentLength,
+          kind: classified.kind,
+          tabId: details.tabId,
+          pageUrl: tab.url ?? "",
+          pageTitle: tab.title ?? "",
+          detectedAt: Date.now(),
+        };
+        const updated = mediaStore.record(item);
+        persistMediaSession();
+        void chrome.tabs
+          .sendMessage(details.tabId, { kind: "mediaUpdated", items: updated })
+          .catch(() => {});
+      } catch {
+        // tab closed
+      }
+    })();
   },
   { urls: ["http://*/*", "https://*/*"] },
   ["responseHeaders"],
 );
 
-chrome.tabs.onRemoved.addListener((tabId) => mediaStore.clearTab(tabId));
+chrome.tabs.onRemoved.addListener((tabId) => {
+  mediaStore.clearTab(tabId);
+  persistMediaSession();
+});
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
     mediaStore.clearTab(tabId);
+    persistMediaSession();
   }
 });
 
 // Context menu: "Download with VelocityDM"
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({
-    id: "velocity-download-link",
-    title: "Download with VelocityDM",
-    contexts: ["link", "video", "audio", "image"],
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: "velocity-download-link",
+      title: "Download with VelocityDM",
+      contexts: ["link", "video", "audio", "image"],
+    });
   });
   chrome.alarms.create("vdm-keepalive", { periodInMinutes: 0.5 });
   void connectToDesktop();
@@ -343,12 +474,11 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // Internal messages from Popup & Content Scripts
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   void (async () => {
+    await hydrateSessionState();
     await loadSettings();
     switch (msg?.kind) {
       case "getState": {
-        if (!ws || ws.readyState !== WebSocket.OPEN) {
-          await connectToDesktop();
-        }
+        await connectToDesktop();
         const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
         const tabId = activeTab?.id ?? -1;
         sendResponse({
@@ -363,6 +493,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
       case "getTabMedia": {
+        await connectToDesktop();
         const tabId = sender.tab?.id ?? -1;
         sendResponse({
           showOverlay: settings.showVideoOverlay && connectedPort !== null && isAuthenticated,
@@ -383,10 +514,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       case "downloadMedia": {
         await connectToDesktop();
+        if (!connectedPort || !isAuthenticated) {
+          sendResponse({ ok: false, error: "VelocityDM desktop app is offline or not paired" });
+          break;
+        }
         const url = String(msg.url ?? "");
         const referer = String(msg.pageUrl ?? sender.tab?.url ?? "");
         const headers = await buildForwardHeaders(url, referer || undefined);
-        const sent = sendBridge({
+        const res = await sendBridgeAndAwaitResult({
           type: "createTask",
           url,
           filename: msg.filename ? String(msg.filename) : undefined,
@@ -395,10 +530,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           fileSize: typeof msg.size === "number" ? msg.size : undefined,
           source: "media",
         });
-        sendResponse({ ok: sent });
+        sendResponse(res);
         break;
       }
       case "taskAction": {
+        await connectToDesktop();
         const sent = sendBridge({
           type: "taskAction",
           taskId: String(msg.taskId),
@@ -408,7 +544,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
       case "skipNextDownload": {
-        skipNextDownload = true;
+        // Short 4-second Alt-click bypass window so Alt+Tab never silently eats a later download
+        skipUntilMs = Date.now() + 4000;
+        sendResponse({ ok: true });
+        break;
+      }
+      case "clearSkipDownload": {
+        skipUntilMs = 0;
         sendResponse({ ok: true });
         break;
       }

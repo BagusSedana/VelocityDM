@@ -78,6 +78,7 @@ pub fn toggle_drop_basket(app: &AppHandle) -> Result<bool, String> {
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
+    .disable_drag_drop_handler()
     .build()
     .map_err(|e| e.to_string())?;
 

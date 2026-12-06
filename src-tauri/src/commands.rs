@@ -3,8 +3,9 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
+use tokio::sync::Semaphore;
 use velocity_core::engine::Engine;
 use velocity_core::models::{
     AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, DownloadQueue, RemoteFile, Task,
@@ -17,6 +18,20 @@ pub type EngineState = Arc<Engine>;
 pub struct BridgeStatusDto {
     pub listening_port: Option<u16>,
     pub connected_clients: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchFailureDto {
+    pub url: String,
+    pub error: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchResultDto {
+    pub created: Vec<Task>,
+    pub failed: Vec<BatchFailureDto>,
 }
 
 #[tauri::command]
@@ -48,36 +63,66 @@ pub async fn add_batch_tasks(
     queue_id: Option<String>,
     connections: Option<u8>,
     start_immediately: bool,
-) -> Result<Vec<Task>, String> {
+) -> Result<BatchResultDto, String> {
+    let clean_urls: Vec<String> = urls
+        .into_iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+    let folder = output_folder
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    // Bound concurrent probing/creation to 6 workers so large batch lists do not stall sequentially
+    let sem = Arc::new(Semaphore::new(6));
+    let mut handles = Vec::with_capacity(clean_urls.len());
+    for url in clean_urls {
+        let eng = Arc::clone(engine.inner());
+        let sem = Arc::clone(&sem);
+        let folder = folder.clone();
+        let category_id = category_id.clone();
+        let queue_id = queue_id.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let opts = AddTaskOptions {
+                url: url.clone(),
+                referer_url: None,
+                filename: None,
+                output_folder: folder,
+                category_id,
+                queue_id,
+                connections,
+                speed_limit_bps: None,
+                headers: BTreeMap::new(),
+                description: "Batch download".to_string(),
+                conflict_policy: None,
+                start_immediately,
+                probed: None,
+            };
+            match eng.add_task(opts).await {
+                Ok(task) => Ok(task),
+                Err(e) => Err(BatchFailureDto {
+                    url,
+                    error: e.to_string(),
+                }),
+            }
+        }));
+    }
+
     let mut created = Vec::new();
-    for url in urls {
-        let clean = url.trim();
-        if clean.is_empty() {
-            continue;
-        }
-        let opts = AddTaskOptions {
-            url: clean.to_string(),
-            referer_url: None,
-            filename: None,
-            output_folder: output_folder
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from),
-            category_id: category_id.clone(),
-            queue_id: queue_id.clone(),
-            connections,
-            speed_limit_bps: None,
-            headers: BTreeMap::new(),
-            description: "Batch download".to_string(),
-            conflict_policy: None,
-            start_immediately,
-            probed: None,
-        };
-        if let Ok(t) = engine.add_task(opts).await {
-            created.push(t);
+    let mut failed = Vec::new();
+    for h in handles {
+        match h.await {
+            Ok(Ok(task)) => created.push(task),
+            Ok(Err(fail)) => failed.push(fail),
+            Err(je) => failed.push(BatchFailureDto {
+                url: String::new(),
+                error: je.to_string(),
+            }),
         }
     }
-    Ok(created)
+    Ok(BatchResultDto { created, failed })
 }
 
 #[tauri::command]
@@ -116,8 +161,8 @@ pub fn upsert_queue(engine: State<'_, EngineState>, queue: DownloadQueue) -> Res
 }
 
 #[tauri::command]
-pub fn delete_queue(engine: State<'_, EngineState>, id: String) -> Result<(), String> {
-    engine.delete_queue(&id).map_err(|e| e.to_string())
+pub async fn delete_queue(engine: State<'_, EngineState>, id: String) -> Result<(), String> {
+    engine.delete_queue(&id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -169,6 +214,11 @@ pub fn get_bridge_status(engine: State<'_, EngineState>) -> BridgeStatusDto {
         listening_port,
         connected_clients,
     }
+}
+
+#[tauri::command]
+pub fn set_relink_capture_task(engine: State<'_, EngineState>, task_id: Option<String>) {
+    engine.set_relink_capture_task(task_id);
 }
 
 #[tauri::command]
@@ -255,11 +305,18 @@ pub fn get_settings(engine: State<'_, EngineState>) -> Result<AppSettings, Strin
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
+    app: AppHandle,
     engine: State<'_, EngineState>,
     settings: AppSettings,
 ) -> Result<(), String> {
-    engine.save_settings(settings).map_err(|e| e.to_string())
+    engine
+        .inner()
+        .save_settings(settings.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("settings-updated", &settings);
+    Ok(())
 }
 
 #[tauri::command]

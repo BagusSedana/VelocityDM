@@ -67,6 +67,16 @@ export interface BridgeStatusDto {
   connectedClients: number;
 }
 
+export interface BatchFailureDto {
+  url: string;
+  error: string;
+}
+
+export interface BatchResultDto {
+  created: TaskDto[];
+  failed: BatchFailureDto[];
+}
+
 export interface TaskDto {
   id: string;
   url: string;

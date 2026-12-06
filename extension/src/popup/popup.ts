@@ -66,14 +66,28 @@ function render(state: PopupState) {
       btn.className = "primary";
       btn.textContent = "Download";
       btn.onclick = () => {
-        void chrome.runtime.sendMessage({
-          kind: "downloadMedia",
-          url: m.url,
-          filename: m.filename,
-          size: m.size,
-          pageUrl: m.pageUrl,
-        });
-        btn.textContent = "Sent";
+        btn.disabled = true;
+        btn.textContent = "Sending...";
+        void chrome.runtime
+          .sendMessage({
+            kind: "downloadMedia",
+            url: m.url,
+            filename: m.filename,
+            size: m.size,
+            pageUrl: m.pageUrl,
+          })
+          .then((res: { ok?: boolean; error?: string } | undefined) => {
+            btn.textContent = res?.ok ? "Sent" : "Error";
+            btn.title = res?.error ?? "";
+            setTimeout(() => {
+              btn.disabled = false;
+              btn.textContent = "Download";
+            }, 1500);
+          })
+          .catch(() => {
+            btn.disabled = false;
+            btn.textContent = "Error";
+          });
       };
       row.append(name, btn);
       mediaList.appendChild(row);

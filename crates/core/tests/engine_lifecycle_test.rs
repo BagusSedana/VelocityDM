@@ -356,7 +356,7 @@ async fn test_concurrent_start_task_does_not_spawn_duplicates_or_exceed_limit() 
     let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
     let mut settings = engine.get_settings().unwrap();
     settings.max_concurrent_downloads = 1;
-    engine.save_settings(settings).unwrap();
+    engine.save_settings(settings).await.unwrap();
 
     let mut ids = Vec::new();
     for i in 0..3 {

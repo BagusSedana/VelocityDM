@@ -85,6 +85,11 @@ pub fn update_taskbar_progress(app: &AppHandle, engine: &Engine) {
                 status: Some(ProgressBarStatus::Paused),
                 progress: pct.map(|v| v.min(100)),
             }
+        } else if tasks.iter().any(|t| t.status == TaskStatus::Failed) {
+            ProgressBarState {
+                status: Some(ProgressBarStatus::Error),
+                progress: Some(100),
+            }
         } else {
             ProgressBarState {
                 status: Some(ProgressBarStatus::None),

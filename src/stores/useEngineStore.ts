@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AddTaskOptionsDto,
   AppSettingsDto,
+  BatchResultDto,
   BridgeStatusDto,
   CategoryDto,
   ChecksumAlgorithm,
@@ -25,6 +26,7 @@ interface EngineStore {
   theme: "dark" | "light";
   initialized: boolean;
   errorBanner: string | null;
+  suppressedClipboardUrl: string | null;
 
   init: () => Promise<void>;
   setActiveFilter: (filter: string) => void;
@@ -32,6 +34,7 @@ interface EngineStore {
   setSelectedTaskIds: (ids: string[]) => void;
   toggleTheme: () => void;
   clearError: () => void;
+  suppressClipboardUrl: (url: string) => void;
 
   probeUrl: (url: string, headers?: Record<string, string>) => Promise<RemoteFileDto>;
   addTask: (options: AddTaskOptionsDto) => Promise<TaskDto>;
@@ -42,7 +45,8 @@ interface EngineStore {
     queueId?: string | null;
     connections?: number | null;
     startImmediately: boolean;
-  }) => Promise<TaskDto[]>;
+  }) => Promise<BatchResultDto>;
+  setRelinkCaptureTask: (taskId: string | null) => Promise<void>;
   startTask: (id: string) => Promise<void>;
   pauseTask: (id: string) => Promise<void>;
   pauseAll: () => Promise<void>;
@@ -68,6 +72,7 @@ interface EngineStore {
 }
 
 let unlistenEvents: UnlistenFn | null = null;
+let unlistenSettings: UnlistenFn | null = null;
 let initInFlight: Promise<void> | null = null;
 
 function applyThemeClass(theme: "dark" | "light") {
@@ -91,6 +96,7 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
   theme: "dark",
   initialized: false,
   errorBanner: null,
+  suppressedClipboardUrl: null,
 
   init: async () => {
     if (get().initialized) return;
@@ -186,6 +192,18 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
             });
           });
         }
+        if (!unlistenSettings) {
+          unlistenSettings = await listen<AppSettingsDto>(
+            "settings-updated",
+            (event) => {
+              const nextSettings = event.payload;
+              const nextTheme: "dark" | "light" =
+                nextSettings.theme === "light" ? "light" : "dark";
+              applyThemeClass(nextTheme);
+              set({ settings: nextSettings, theme: nextTheme });
+            },
+          );
+        }
       } catch (err) {
         set({ errorBanner: String(err), initialized: true });
       } finally {
@@ -199,6 +217,7 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setSelectedTaskIds: (selectedTaskIds) => set({ selectedTaskIds }),
   clearError: () => set({ errorBanner: null }),
+  suppressClipboardUrl: (url) => set({ suppressedClipboardUrl: url }),
 
   toggleTheme: () => {
     const next: "dark" | "light" = get().theme === "dark" ? "light" : "dark";
@@ -215,15 +234,31 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
 
   addTask: (options) => invoke<TaskDto>("add_task", { options }),
 
-  addBatchTasks: (args) =>
-    invoke<TaskDto[]>("add_batch_tasks", {
+  addBatchTasks: async (args) => {
+    const res = await invoke<BatchResultDto>("add_batch_tasks", {
       urls: args.urls,
       outputFolder: args.outputFolder ?? null,
       categoryId: args.categoryId ?? null,
       queueId: args.queueId ?? null,
       connections: args.connections ?? null,
       startImmediately: args.startImmediately,
-    }),
+    });
+    if (res.failed.length > 0) {
+      const sample = res.failed[0];
+      set({
+        errorBanner: `Batch: ${res.created.length} added, ${res.failed.length} failed (${sample.error})`,
+      });
+    }
+    return res;
+  },
+
+  setRelinkCaptureTask: async (taskId) => {
+    try {
+      await invoke("set_relink_capture_task", { taskId });
+    } catch {
+      // ignore if bridge disabled
+    }
+  },
 
   startTask: async (id) => {
     try {

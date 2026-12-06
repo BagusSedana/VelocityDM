@@ -27,6 +27,43 @@ const MEDIA_EXT_MAP: Record<string, SniffedMedia["kind"]> = {
 
 const IGNORED_SEGMENT_EXTS = new Set(["ts", "m4s", "cmfv", "cmfa", "key"]);
 
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Extracts a lowercase file extension strictly from a filename basename or the last
+ * path segment of an HTTP(S) URL pathname — never from the hostname/TLD.
+ */
+export function extractDownloadExtension(
+  filename: string | undefined,
+  url: string,
+): string {
+  const cleanedName = (filename ?? "").trim();
+  if (cleanedName) {
+    const base = cleanedName.split(/[\\/]/).pop() ?? "";
+    const dot = base.lastIndexOf(".");
+    if (dot > 0 && dot < base.length - 1) {
+      return base.slice(dot + 1).toLowerCase();
+    }
+  }
+  try {
+    const pathname = new URL(url).pathname;
+    const lastSeg = pathname.split("/").filter(Boolean).pop() ?? "";
+    const dot = lastSeg.lastIndexOf(".");
+    if (dot > 0 && dot < lastSeg.length - 1) {
+      return lastSeg.slice(dot + 1).toLowerCase();
+    }
+  } catch {
+    // invalid URL
+  }
+  return "";
+}
+
 export function classifyMediaResponse(
   url: string,
   contentType: string | null,
@@ -77,7 +114,7 @@ export function classifyMediaResponse(
     return null;
   }
 
-  const decodedName = decodeURIComponent(lastSegment).replace(/[<>:"/\\|?*]/g, "_");
+  const decodedName = safeDecode(lastSegment).replace(/[<>:"/\\|?*]/g, "_");
   const filename = decodedName.includes(".")
     ? decodedName
     : `${decodedName}.${kind === "hls" ? "m3u8" : kind === "dash" ? "mpd" : kind === "audio" ? "mp3" : "mp4"}`;
@@ -95,7 +132,6 @@ export class TabMediaStore {
       this.byTab.set(item.tabId, tabMap);
     }
     tabMap.set(item.url, item);
-    // Keep at most 25 entries per tab
     if (tabMap.size > 25) {
       const oldestKey = tabMap.keys().next().value;
       if (oldestKey) tabMap.delete(oldestKey);
@@ -111,5 +147,27 @@ export class TabMediaStore {
 
   clearTab(tabId: number): void {
     this.byTab.delete(tabId);
+  }
+
+  serialize(): Record<string, SniffedMedia[]> {
+    const out: Record<string, SniffedMedia[]> = {};
+    for (const [tabId, map] of this.byTab.entries()) {
+      out[String(tabId)] = Array.from(map.values());
+    }
+    return out;
+  }
+
+  hydrate(raw: Record<string, SniffedMedia[]> | undefined): void {
+    if (!raw || typeof raw !== "object") return;
+    this.byTab.clear();
+    for (const [tabKey, list] of Object.entries(raw)) {
+      const tabId = Number(tabKey);
+      if (!Number.isFinite(tabId) || !Array.isArray(list)) continue;
+      const map = new Map<string, SniffedMedia>();
+      for (const item of list) {
+        map.set(item.url, item);
+      }
+      this.byTab.set(tabId, map);
+    }
   }
 }

@@ -50,7 +50,7 @@ impl TaskService {
     ) -> Result<Arc<Self>, CoreError> {
         let mut map = HashMap::new();
         for mut task in store.list_tasks()? {
-            if task.status == TaskStatus::Running {
+            if matches!(task.status, TaskStatus::Running | TaskStatus::Waiting) {
                 task.status = TaskStatus::Paused;
                 task.speed_bps = 0;
                 task.eta_seconds = None;
@@ -213,6 +213,30 @@ impl TaskService {
             }
         };
         if let Some(task) = updated {
+            let _ = self.events.send(EngineEvent::TaskUpdated { task });
+        }
+        Ok(())
+    }
+
+    pub fn clear_queue_for_tasks(&self, queue_id: &str) -> Result<(), CoreError> {
+        let updated: Vec<Task> = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let mut changed = Vec::new();
+            let now = Utc::now().timestamp();
+            for t in tasks.values_mut() {
+                if t.queue_id.as_deref() == Some(queue_id) {
+                    t.queue_id = None;
+                    if t.status == TaskStatus::Queued {
+                        t.status = TaskStatus::Paused;
+                    }
+                    t.updated_at = now;
+                    self.store.update_task(t)?;
+                    changed.push(t.clone());
+                }
+            }
+            changed
+        };
+        for task in updated {
             let _ = self.events.send(EngineEvent::TaskUpdated { task });
         }
         Ok(())
@@ -407,6 +431,11 @@ impl TaskService {
                     let completed_task = {
                         let mut tasks = svc.tasks.lock().expect("tasks lock poisoned");
                         if let Some(t) = tasks.get_mut(&task_id) {
+                            if let Some(final_p) = &res.final_path {
+                                if let Some(fname) = final_p.file_name() {
+                                    t.filename = fname.to_string_lossy().into_owned();
+                                }
+                            }
                             t.status = TaskStatus::Completed;
                             t.total_size = Some(res.total_bytes);
                             t.downloaded_bytes = res.total_bytes;
@@ -593,20 +622,33 @@ impl TaskService {
     }
 
     pub async fn pause_all(&self) -> Result<(), CoreError> {
-        let ids: Vec<TaskId> = {
-            let tasks = self.tasks.lock().expect("tasks lock poisoned");
-            tasks
-                .values()
-                .filter(|t| {
-                    matches!(
-                        t.status,
-                        TaskStatus::Running | TaskStatus::Waiting | TaskStatus::Queued
-                    )
-                })
-                .map(|t| t.id.clone())
-                .collect()
+        // First transition Waiting/Queued tasks to Paused under lock so pausing active workers
+        // cannot trigger promote_waiting_tasks() to launch them before pause_all reaches them.
+        let (paused_early, running_ids): (Vec<Task>, Vec<TaskId>) = {
+            let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let mut early = Vec::new();
+            let mut running = Vec::new();
+            let now = Utc::now().timestamp();
+            for t in tasks.values_mut() {
+                match t.status {
+                    TaskStatus::Waiting | TaskStatus::Queued => {
+                        t.status = TaskStatus::Paused;
+                        t.speed_bps = 0;
+                        t.eta_seconds = None;
+                        t.updated_at = now;
+                        let _ = self.store.update_task(t);
+                        early.push(t.clone());
+                    }
+                    TaskStatus::Running => running.push(t.id.clone()),
+                    _ => {}
+                }
+            }
+            (early, running)
         };
-        for id in ids {
+        for task in paused_early {
+            let _ = self.events.send(EngineEvent::TaskUpdated { task });
+        }
+        for id in running_ids {
             let _ = self.pause_task(&id).await;
         }
         Ok(())
@@ -696,6 +738,8 @@ impl TaskService {
                 .ok_or_else(|| CoreError::NotFound(id.to_string()))?
         };
 
+        let settings = self.store.get_settings().unwrap_or_default();
+        let effective_url = rewrite_mirror_url(new_url, &settings.github_mirror_prefix);
         let remote = self.probe_url(new_url, &new_headers).await?;
         if !remote.supports_range {
             return Err(CoreError::RelinkMismatch(
@@ -723,7 +767,7 @@ impl TaskService {
             let t = tasks
                 .get_mut(id)
                 .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
-            t.url = new_url.to_string();
+            t.url = effective_url;
             if !new_headers.is_empty() {
                 t.headers = new_headers;
             }

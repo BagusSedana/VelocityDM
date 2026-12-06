@@ -176,7 +176,12 @@ export function SchedulerModal({ onClose }: { onClose: () => void }) {
                     ) : (
                       <button
                         type="button"
-                        onClick={() => void startQueue(draft.id)}
+                        onClick={() =>
+                          void (async () => {
+                            await upsertQueue(draft);
+                            await startQueue(draft.id);
+                          })()
+                        }
                         className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12px] font-semibold text-white"
                         style={{ backgroundColor: "var(--emerald)" }}
                       >
@@ -259,9 +264,19 @@ export function SchedulerModal({ onClose }: { onClose: () => void }) {
                     <input
                       type="checkbox"
                       checked={draft.scheduleEnabled}
-                      onChange={(e) =>
-                        setDraft({ ...draft, scheduleEnabled: e.target.checked })
-                      }
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        setDraft({
+                          ...draft,
+                          scheduleEnabled: enabled,
+                          startTimeHhmm: enabled
+                            ? (draft.startTimeHhmm ?? "02:00")
+                            : draft.startTimeHhmm,
+                          stopTimeHhmm: enabled
+                            ? (draft.stopTimeHhmm ?? "06:00")
+                            : draft.stopTimeHhmm,
+                        });
+                      }}
                     />
                     Enable daily schedule (local clock HH:MM)
                   </label>

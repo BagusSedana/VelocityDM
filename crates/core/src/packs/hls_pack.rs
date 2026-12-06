@@ -1,6 +1,6 @@
 use crate::error::CoreError;
 use crate::file_writer::sanitize_filename;
-use crate::models::{RemoteFile, SegmentState, SegmentStatus};
+use crate::models::RemoteFile;
 use crate::packs::{DownloadPack, DownloadRequest, DownloadResult, ProgressReport};
 use crate::platform::find_binary;
 use crate::speed_limiter::EmaSpeedMeter;
@@ -9,12 +9,40 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 use url::Url;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
 
 pub struct HlsPack {
     transport: Arc<dyn HttpTransport>,
@@ -43,7 +71,8 @@ impl HlsPack {
                 return Err(CoreError::Other("HLS playlist exceeds 8 MiB limit".into()));
             }
         }
-        String::from_utf8(buf).map_err(|e| CoreError::Other(format!("invalid UTF-8 playlist: {e}")))
+        String::from_utf8(buf)
+            .map_err(|e| CoreError::Other(format!("invalid UTF-8 playlist: {e}")))
     }
 
     async fn resolve_media_segments(
@@ -96,10 +125,48 @@ fn parse_bandwidth(attrs: &str) -> Option<u64> {
     None
 }
 
+fn parse_quoted_attr(attrs: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = attrs.find(&needle)? + needle.len();
+    let rest = &attrs[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
 fn parse_media_playlist_uris(text: &str, base: &Url) -> Result<Vec<String>, CoreError> {
     let mut segments = Vec::new();
     for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
+            let method = attrs
+                .split(',')
+                .find_map(|p| p.trim().strip_prefix("METHOD="))
+                .map(|m| m.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            if !method.is_empty() && method != "NONE" {
+                return Err(CoreError::Other(format!(
+                    "Encrypted HLS stream (#EXT-X-KEY METHOD={method}) is not supported yet"
+                )));
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-BYTERANGE:") {
+            return Err(CoreError::Other(
+                "HLS #EXT-X-BYTERANGE playlists are not supported yet".to_string(),
+            ));
+        }
+        if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
+            if let Some(uri) = parse_quoted_attr(attrs, "URI") {
+                let resolved = base
+                    .join(&uri)
+                    .map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
+                segments.push(resolved.to_string());
+            }
+            continue;
+        }
+        if line.starts_with('#') {
             continue;
         }
         let resolved = base
@@ -186,19 +253,41 @@ impl DownloadPack for HlsPack {
         let completed_segs = Arc::new(AtomicU64::new(0));
         let meter = Arc::new(tokio::sync::Mutex::new(EmaSpeedMeter::new(0)));
 
-        let mut handles = Vec::with_capacity(total_segs);
+        // Stream each segment to disk in a temporary parts directory instead of buffering GBs in RAM
+        let parts_dir = PathBuf::from(format!("{}.hls_parts", req.target_path.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&parts_dir);
+        std::fs::create_dir_all(&parts_dir)?;
+        let _parts_guard = TempDirGuard(parts_dir.clone());
+
+        let (internal_cancel_tx, internal_cancel_rx) = watch::channel(false);
+        let bridge_cancel_tx = internal_cancel_tx.clone();
+        let mut ext_cancel_rx = req.cancel_rx.clone();
+        let bridge_handle = tokio::spawn(async move {
+            loop {
+                if *ext_cancel_rx.borrow() {
+                    let _ = bridge_cancel_tx.send(true);
+                    break;
+                }
+                if ext_cancel_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut join_set: JoinSet<Result<(), CoreError>> = JoinSet::new();
         for (idx, seg_url) in seg_urls.into_iter().enumerate() {
             let sem = Arc::clone(&sem);
             let transport = Arc::clone(&self.transport);
             let headers = req.headers.clone();
             let limiter = Arc::clone(&req.speed_limiter);
-            let mut crx = req.cancel_rx.clone();
+            let mut crx = internal_cancel_rx.clone();
             let dl_counter = Arc::clone(&downloaded_bytes);
             let seg_counter = Arc::clone(&completed_segs);
             let on_progress = Arc::clone(&req.on_progress);
             let meter = Arc::clone(&meter);
+            let part_path = parts_dir.join(format!("seg_{idx:06}.part"));
 
-            handles.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let _permit = tokio::select! {
                     biased;
                     _ = crx.changed() => return Err(CoreError::Cancelled),
@@ -214,7 +303,7 @@ impl DownloadPack for HlsPack {
                     r = transport.open_stream(&seg_url, &headers, None) => r?,
                 };
 
-                let mut data = Vec::new();
+                let mut out_file = tokio::fs::File::create(&part_path).await?;
                 loop {
                     let next = tokio::select! {
                         biased;
@@ -233,49 +322,68 @@ impl DownloadPack for HlsPack {
                         _ = crx.changed() => return Err(CoreError::Cancelled),
                         _ = limiter.acquire(chunk.len()) => {}
                     }
-                    data.extend_from_slice(&chunk);
+                    if *crx.borrow() {
+                        return Err(CoreError::Cancelled);
+                    }
+                    out_file.write_all(&chunk).await?;
                     dl_counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 }
+                out_file.flush().await?;
 
                 let done_segs = seg_counter.fetch_add(1, Ordering::SeqCst) + 1;
                 let total_dl = dl_counter.load(Ordering::Relaxed);
-                let (speed_bps, _) = meter.lock().await.sample(total_dl, None);
-
                 let est_total = if done_segs > 0 {
                     Some((total_dl as f64 / done_segs as f64 * total_segs as f64) as u64)
                 } else {
                     None
                 };
+                let (speed_bps, eta_seconds) = meter.lock().await.sample(total_dl, est_total);
 
+                // Emit continuous byte-accurate progress (segments empty so UI renders real bytes)
                 (on_progress)(ProgressReport {
                     downloaded_bytes: total_dl,
                     total_size: est_total,
                     speed_bps,
-                    eta_seconds: None,
+                    eta_seconds,
                     supports_range: false,
-                    segments: vec![SegmentState {
-                        index: 0,
-                        start: 0,
-                        current: done_segs,
-                        end: (total_segs as u64).saturating_sub(1),
-                        status: SegmentStatus::Receiving,
-                        speed_bps,
-                    }],
+                    segments: vec![],
                 });
 
-                Ok::<(usize, Vec<u8>), CoreError>((idx, data))
-            }));
+                Ok(())
+            });
         }
 
-        let mut parts: Vec<Option<Vec<u8>>> = vec![None; total_segs];
-        for h in handles {
-            let (idx, bytes) = h
-                .await
-                .map_err(|e| CoreError::Other(e.to_string()))??;
-            parts[idx] = Some(bytes);
+        let mut first_error: Option<CoreError> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                    let _ = internal_cancel_tx.send(true);
+                    join_set.abort_all();
+                }
+                Err(je) if !je.is_cancelled() => {
+                    if first_error.is_none() {
+                        first_error = Some(CoreError::Other(je.to_string()));
+                    }
+                    let _ = internal_cancel_tx.send(true);
+                    join_set.abort_all();
+                }
+                Err(_) => {}
+            }
+        }
+        bridge_handle.abort();
+
+        if *req.cancel_rx.borrow() {
+            return Err(CoreError::Cancelled);
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
 
-        // Write assembled segments sequentially
+        // Stream-assemble temp segment files sequentially with bounded memory (64 KiB buffer)
         let wants_mp4 = req
             .target_path
             .extension()
@@ -288,42 +396,72 @@ impl DownloadPack for HlsPack {
             None
         };
 
-        let target_path = req.target_path.clone();
-        let final_bytes = tokio::task::spawn_blocking(move || -> Result<u64, CoreError> {
-            let raw_out = if ffmpeg_bin.is_some() {
-                target_path.with_extension("hls_tmp.ts")
-            } else {
-                target_path.clone()
-            };
+        let raw_out = if ffmpeg_bin.is_some() {
+            req.target_path.with_extension("hls_tmp.ts")
+        } else {
+            req.target_path.clone()
+        };
+        let mut raw_guard = TempFileGuard(if ffmpeg_bin.is_some() {
+            Some(raw_out.clone())
+        } else {
+            None
+        });
 
+        let parts_dir_asm = parts_dir.clone();
+        let raw_out_asm = raw_out.clone();
+        let asm_cancel_rx = req.cancel_rx.clone();
+        let mut final_bytes = tokio::task::spawn_blocking(move || -> Result<u64, CoreError> {
+            let mut out = BufWriter::with_capacity(64 * 1024, File::create(&raw_out_asm)?);
             let mut total_written = 0u64;
-            {
-                let mut f = File::create(&raw_out)?;
-                for part in parts.into_iter().flatten() {
-                    f.write_all(&part)?;
-                    total_written += part.len() as u64;
+            for idx in 0..total_segs {
+                if *asm_cancel_rx.borrow() {
+                    return Err(CoreError::Cancelled);
                 }
-                f.sync_all()?;
+                let p = parts_dir_asm.join(format!("seg_{idx:06}.part"));
+                let mut src = BufReader::with_capacity(64 * 1024, File::open(&p)?);
+                total_written += std::io::copy(&mut src, &mut out)?;
             }
-
-            if let Some(ffmpeg) = ffmpeg_bin {
-                let status = std::process::Command::new(ffmpeg)
-                    .args(["-y", "-i"])
-                    .arg(&raw_out)
-                    .args(["-c", "copy"])
-                    .arg(&target_path)
-                    .status()?;
-                let _ = std::fs::remove_file(&raw_out);
-                if !status.success() {
-                    return Err(CoreError::Other("ffmpeg remux failed".to_string()));
-                }
-                total_written = std::fs::metadata(&target_path)?.len();
-            }
-
+            out.flush()?;
+            out.get_ref().sync_all()?;
             Ok(total_written)
         })
         .await
         .map_err(|e| CoreError::Other(e.to_string()))??;
+
+        if let Some(ffmpeg) = ffmpeg_bin {
+            let mut cmd = Command::new(ffmpeg);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.args(["-y", "-i"])
+                .arg(&raw_out)
+                .args(["-c", "copy"])
+                .arg(&req.target_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let mut child = cmd.spawn()?;
+            let status = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(CoreError::Cancelled);
+                    }
+                    child.wait().await?
+                }
+                st = child.wait() => st?,
+            };
+            if !status.success() {
+                return Err(CoreError::Other(format!(
+                    "ffmpeg remux failed with status {status}"
+                )));
+            }
+            final_bytes = std::fs::metadata(&req.target_path)?.len();
+        } else {
+            raw_guard.disarm();
+        }
 
         (req.on_progress)(ProgressReport {
             downloaded_bytes: final_bytes,
@@ -331,14 +469,7 @@ impl DownloadPack for HlsPack {
             speed_bps: 0,
             eta_seconds: Some(0),
             supports_range: false,
-            segments: vec![SegmentState {
-                index: 0,
-                start: 0,
-                current: final_bytes,
-                end: final_bytes.saturating_sub(1),
-                status: SegmentStatus::Finished,
-                speed_bps: 0,
-            }],
+            segments: vec![],
         });
 
         Ok(DownloadResult {
@@ -346,6 +477,7 @@ impl DownloadPack for HlsPack {
             supports_range: false,
             etag: None,
             last_modified: None,
+            final_path: None,
         })
     }
 }

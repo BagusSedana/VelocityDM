@@ -37,24 +37,37 @@ pub fn rewrite_mirror_url(url: &str, mirror_prefix: &str) -> String {
 
 /// Searches `{app_data_dir}/bin/{name}` first, then system PATH.
 pub fn find_binary(name: &str, app_data_dir: Option<&Path>) -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) && !name.ends_with(".exe") {
-        format!("{name}.exe")
+    let candidates: Vec<String> = if cfg!(windows) {
+        if name.ends_with(".exe") || name.ends_with(".cmd") || name.ends_with(".bat") {
+            vec![name.to_string()]
+        } else {
+            vec![
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                format!("{name}.bat"),
+            ]
+        }
     } else {
-        name.to_string()
+        vec![name.to_string()]
     };
 
     if let Some(dir) = app_data_dir {
-        let bundled = dir.join("bin").join(&exe_name);
-        if bundled.is_file() {
-            return Some(bundled);
+        let bin_dir = dir.join("bin");
+        for exe in &candidates {
+            let bundled = bin_dir.join(exe);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
         }
     }
 
     let path_var = std::env::var_os("PATH")?;
     for entry in std::env::split_paths(&path_var) {
-        let candidate = entry.join(&exe_name);
-        if candidate.is_file() {
-            return Some(candidate);
+        for exe in &candidates {
+            let candidate = entry.join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -64,19 +77,26 @@ pub fn find_binary(name: &str, app_data_dir: Option<&Path>) -> Option<PathBuf> {
 pub fn execute_os_power_action(action: PostQueueAction) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         match action {
             PostQueueAction::Shutdown => {
                 Command::new("shutdown")
                     .args(["/s", "/t", "30", "/c", "VelocityDM queue completed"])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn()?;
             }
             PostQueueAction::Hibernate => {
-                Command::new("shutdown").args(["/h"]).spawn()?;
+                Command::new("shutdown")
+                    .args(["/h"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()?;
             }
             PostQueueAction::Sleep => {
                 Command::new("rundll32.exe")
                     .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn()?;
             }
             PostQueueAction::None | PostQueueAction::ExitApp => {}

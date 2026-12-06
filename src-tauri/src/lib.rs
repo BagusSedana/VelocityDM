@@ -106,6 +106,7 @@ pub fn run() {
             commands::set_task_speed_limit,
             commands::set_global_speed_limit,
             commands::get_bridge_status,
+            commands::set_relink_capture_task,
             commands::resolve_category_folder,
             commands::list_recent_folders,
             commands::start_task,

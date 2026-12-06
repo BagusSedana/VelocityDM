@@ -35,8 +35,11 @@ describe("expandBatchInput", () => {
     ]);
   });
 
-  it("caps overly large ranges safely at 500 items", () => {
+  it("caps overly large ranges safely at 500 items and ignores mixed-case letter ranges like [Z-a]", () => {
     const urls = expandBatchInput("https://example.com/f_[1-9999].bin");
     expect(urls.length).toBe(500);
+    expect(expandBatchInput("https://example.com/part_[Z-a].bin")).toEqual([
+      "https://example.com/part_[Z-a].bin",
+    ]);
   });
 });

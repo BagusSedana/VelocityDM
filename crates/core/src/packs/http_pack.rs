@@ -395,6 +395,7 @@ impl HttpPack {
             supports_range: false,
             etag: resp.etag.or_else(|| remote.etag.clone()),
             last_modified: resp.last_modified.or_else(|| remote.last_modified.clone()),
+            final_path: None,
         })
     }
 }
@@ -647,6 +648,7 @@ impl DownloadPack for HttpPack {
             supports_range: true,
             etag: remote.etag,
             last_modified: remote.last_modified,
+            final_path: None,
         })
     }
 }

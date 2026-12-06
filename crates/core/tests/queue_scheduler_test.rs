@@ -205,3 +205,220 @@ async fn test_verify_checksum_rejects_incomplete_task() {
         "checksum must reject non-completed tasks"
     );
 }
+
+#[tokio::test]
+async fn test_empty_queue_start_does_not_trigger_post_action() {
+    let data_dir = tempdir().unwrap();
+    let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
+    let mut rx = engine.subscribe();
+
+    engine
+        .upsert_queue(DownloadQueue {
+            id: "empty_power".to_string(),
+            name: "Empty Power Queue".to_string(),
+            max_concurrent: 1,
+            schedule_enabled: false,
+            start_time_hhmm: None,
+            stop_time_hhmm: None,
+            post_action: PostQueueAction::Shutdown,
+            is_running: false,
+            is_builtin: false,
+        })
+        .unwrap();
+
+    engine.start_queue("empty_power").await.unwrap();
+
+    // Must NOT emit PostQueueActionTriggered for a queue that ran 0 tasks!
+    let got_power = timeout(Duration::from_millis(300), async {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::PostQueueActionTriggered { queue_id, .. })
+                    if queue_id == "empty_power" =>
+                {
+                    return true;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(
+        !got_power,
+        "starting an empty queue must NEVER trigger OS Shutdown/Sleep/ExitApp"
+    );
+}
+
+#[test]
+fn test_daily_scheduler_fires_once_per_day_minute_and_again_next_day() {
+    use std::collections::HashMap;
+    use velocity_core::services::queue_service::should_fire_once_at;
+
+    let mut seen: HashMap<String, String> = HashMap::new();
+    assert!(should_fire_once_at(&mut seen, "start:main", "2026-12-06 02:00"));
+    assert!(
+        !should_fire_once_at(&mut seen, "start:main", "2026-12-06 02:00"),
+        "must not re-fire in the same minute of the same day"
+    );
+    assert!(
+        should_fire_once_at(&mut seen, "start:main", "2026-12-07 02:00"),
+        "must fire again at 02:00 on Day 2"
+    );
+}
+
+#[tokio::test]
+async fn test_delete_queue_clears_task_queue_id_and_pause_all_respects_waiting() {
+    let server = MockServer::start().await;
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+    let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
+
+    // Limit global concurrency to 1 so second task enters Waiting
+    let mut settings = engine.get_settings().unwrap();
+    settings.max_concurrent_downloads = 1;
+    engine.save_settings(settings).await.unwrap();
+
+    engine
+        .upsert_queue(DownloadQueue {
+            id: "temp_q".to_string(),
+            name: "Temp Queue".to_string(),
+            max_concurrent: 1,
+            schedule_enabled: false,
+            start_time_hhmm: None,
+            stop_time_hhmm: None,
+            post_action: PostQueueAction::None,
+            is_running: false,
+            is_builtin: false,
+        })
+        .unwrap();
+
+    let t1 = engine
+        .add_task(AddTaskOptions {
+            url: server.url("/slow-no-range/524288"),
+            referer_url: None,
+            filename: Some("t1.bin".to_string()),
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: Some("temp_q".to_string()),
+            connections: Some(1),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: true,
+            probed: None,
+        })
+        .await
+        .unwrap();
+
+    let t2 = engine
+        .add_task(AddTaskOptions {
+            url: server.url("/slow-no-range/524288"),
+            referer_url: None,
+            filename: Some("t2.bin".to_string()),
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: Some("temp_q".to_string()),
+            connections: Some(1),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: true,
+            probed: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(engine.get_task(&t2.id).unwrap().unwrap().status, TaskStatus::Waiting);
+
+    // pause_all must pause BOTH without spuriously starting t2
+    engine.pause_all().await.unwrap();
+    assert_eq!(engine.get_task(&t1.id).unwrap().unwrap().status, TaskStatus::Paused);
+    assert_eq!(engine.get_task(&t2.id).unwrap().unwrap().status, TaskStatus::Paused);
+
+    // delete_queue must clear queue_id on assigned tasks
+    engine.delete_queue("temp_q").await.unwrap();
+    assert_eq!(engine.get_task(&t1.id).unwrap().unwrap().queue_id, None);
+    assert_eq!(engine.get_task(&t2.id).unwrap().unwrap().queue_id, None);
+}
+
+#[tokio::test]
+async fn test_pausing_active_queued_task_advances_next_task_in_queue() {
+    let server = MockServer::start().await;
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+    let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
+    let mut rx = engine.subscribe();
+
+    engine
+        .upsert_queue(DownloadQueue {
+            id: "adv_q".to_string(),
+            name: "Advance Queue".to_string(),
+            max_concurrent: 1,
+            schedule_enabled: false,
+            start_time_hhmm: None,
+            stop_time_hhmm: None,
+            post_action: PostQueueAction::None,
+            is_running: false,
+            is_builtin: false,
+        })
+        .unwrap();
+
+    let t1 = engine
+        .add_task(AddTaskOptions {
+            url: server.url("/slow-no-range/524288"),
+            referer_url: None,
+            filename: Some("slow1.bin".to_string()),
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: Some("adv_q".to_string()),
+            connections: Some(1),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: false,
+            probed: None,
+        })
+        .await
+        .unwrap();
+
+    let t2 = engine
+        .add_task(AddTaskOptions {
+            url: server.url("/file/65536"),
+            referer_url: None,
+            filename: Some("fast2.bin".to_string()),
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: Some("adv_q".to_string()),
+            connections: Some(2),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: false,
+            probed: None,
+        })
+        .await
+        .unwrap();
+
+    engine.start_queue("adv_q").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Pause active t1 -> queue scheduler must advance and complete t2!
+    engine.pause_task(&t1.id).await.unwrap();
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::TaskCompleted { task }) if task.id == t2.id => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("event bus closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("pausing first queued task must advance and finish second queued task");
+}

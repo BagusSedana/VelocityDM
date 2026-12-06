@@ -47,6 +47,7 @@ interface TaskTableProps {
   onRevealFolder: (id: string) => void;
   onOpenProgress: (id: string) => void;
   onVerifySha256: (id: string) => void;
+  onCopyUrl: (url: string) => void;
 }
 
 const columnHelper = createColumnHelper<TaskDto>();
@@ -100,6 +101,7 @@ export function TaskTable({
   onRevealFolder,
   onOpenProgress,
   onVerifySha256,
+  onCopyUrl,
 }: TaskTableProps) {
   const [sorting, setSorting] = useState<SortingState>([
     { id: "createdAt", desc: true },
@@ -302,9 +304,10 @@ export function TaskTable({
                   if (!selectedTaskIds.includes(task.id)) {
                     onSelectChange([task.id]);
                   }
+                  const estimatedHeight = 290 + queues.length * 30;
                   setContextMenu({
-                    x: Math.min(e.clientX, window.innerWidth - 210),
-                    y: Math.min(e.clientY, window.innerHeight - 290),
+                    x: Math.min(e.clientX, Math.max(8, window.innerWidth - 216)),
+                    y: Math.min(e.clientY, Math.max(8, window.innerHeight - estimatedHeight)),
                     task,
                   });
                 }}
@@ -411,7 +414,7 @@ export function TaskTable({
           <ContextItem
             icon={<Copy size={14} />}
             label="Copy download URL"
-            onClick={() => navigator.clipboard.writeText(contextMenu.task.url)}
+            onClick={() => onCopyUrl(contextMenu.task.url)}
           />
 
           <div
