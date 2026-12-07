@@ -13,9 +13,32 @@ import {
 } from "lucide-react";
 import type { MediaFormat, RemoteFileDto } from "@protocol/index";
 import { useEngineStore } from "@/stores/useEngineStore";
+import { detectUrlSource } from "@/utils/url-detect";
 import { formatBytes } from "@/utils/format";
 
-export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
+function applyMediaFormatExtension(name: string, fmt: MediaFormat): string {
+  if (!name.trim()) return name;
+  const targetExt =
+    fmt === "audioMp3"
+      ? "mp3"
+      : fmt === "audioM4a"
+        ? "m4a"
+        : fmt === "videoBest" || fmt === "video1080p" || fmt === "video720p"
+          ? "mp4"
+          : null;
+  if (!targetExt) return name;
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  return `${stem}.${targetExt}`;
+}
+
+export function FileInfoWindow({
+  initialUrl,
+  initialFormat,
+}: {
+  initialUrl?: string;
+  initialFormat?: MediaFormat;
+}) {
   const {
     categories,
     queues,
@@ -31,7 +54,11 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
   const [filename, setFilename] = useState("");
   const [categoryId, setCategoryId] = useState("");
   const [queueId, setQueueId] = useState("");
-  const [mediaFormat, setMediaFormat] = useState<MediaFormat>("auto");
+  const [mediaFormat, setMediaFormat] = useState<MediaFormat>(
+    initialFormat ?? "auto",
+  );
+  const mediaFormatRef = useRef<MediaFormat>(initialFormat ?? "auto");
+  mediaFormatRef.current = mediaFormat;
   const [outputFolder, setOutputFolder] = useState("");
   const [recentFolders, setRecentFolders] = useState<string[]>([]);
   const [connections, setConnections] = useState(8);
@@ -67,11 +94,15 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
     try {
       const info = await probeUrl(clean);
       setProbed(info);
-      setFilename(info.filename);
+      const isMedia = detectUrlSource(clean)?.kind === "media";
+      const displayName = isMedia
+        ? applyMediaFormatExtension(info.filename, mediaFormatRef.current)
+        : info.filename;
+      setFilename(displayName);
 
       // Auto-select matching category by extension (custom categories first, matching Rust core)
-      const ext = info.filename.includes(".")
-        ? info.filename.split(".").pop()?.toLowerCase() ?? ""
+      const ext = displayName.includes(".")
+        ? displayName.split(".").pop()?.toLowerCase() ?? ""
         : "";
       const matched =
         categories.find(
@@ -103,7 +134,16 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
   }, [initialUrl, categories.length]);
 
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
+    let unlistenUrl: (() => void) | null = null;
+    let unlistenFmt: (() => void) | null = null;
+    void listen<string>("file-info-format", (event) => {
+      const nextFmt = event.payload as MediaFormat;
+      if (nextFmt) {
+        setMediaFormat(nextFmt);
+      }
+    }).then((fn) => {
+      unlistenFmt = fn;
+    });
     void listen<string>("file-info-url", (event) => {
       const next = event.payload?.trim();
       if (next) {
@@ -111,13 +151,41 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
         void runProbe(next);
       }
     }).then((fn) => {
-      unlisten = fn;
+      unlistenUrl = fn;
     });
     return () => {
-      unlisten?.();
+      unlistenUrl?.();
+      unlistenFmt?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [categories]);
+
+  const detectedSource = detectUrlSource(url);
+  const isNonMediaLink =
+    detectedSource !== null && detectedSource.kind !== "media";
+
+  const handleMediaFormatChange = async (nextFmt: MediaFormat) => {
+    setMediaFormat(nextFmt);
+    if (filename.trim() && !isNonMediaLink) {
+      const nextName = applyMediaFormatExtension(filename, nextFmt);
+      setFilename(nextName);
+      const ext = nextName.includes(".")
+        ? nextName.split(".").pop()?.toLowerCase() ?? ""
+        : "";
+      const matched =
+        categories.find(
+          (c) => !c.isBuiltin && c.extensions.some((x) => x.toLowerCase() === ext),
+        ) ??
+        categories.find(
+          (c) => c.isBuiltin && c.extensions.some((x) => x.toLowerCase() === ext),
+        );
+      if (matched) {
+        setCategoryId(matched.id);
+        const resolved = await resolveCategoryFolder(matched.id).catch(() => "");
+        if (resolved) setOutputFolder(resolved);
+      }
+    }
+  };
 
   const handleCategoryChange = async (newCatId: string) => {
     setCategoryId(newCatId);
@@ -155,7 +223,7 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
         outputFolder: outputFolder.trim() || null,
         categoryId: categoryId || null,
         queueId: queueId || null,
-        mediaFormat,
+        mediaFormat: isNonMediaLink ? "auto" : mediaFormat,
         connections,
         description: description.trim(),
         startImmediately,
@@ -252,15 +320,20 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
               Media format (YouTube / Audio)
             </label>
             <select
-              value={mediaFormat}
-              onChange={(e) => setMediaFormat(e.target.value as MediaFormat)}
-              className="w-full rounded-md border px-2.5 py-1.5 text-[12.5px] outline-none"
+              value={isNonMediaLink ? "auto" : mediaFormat}
+              disabled={isNonMediaLink}
+              onChange={(e) =>
+                void handleMediaFormatChange(e.target.value as MediaFormat)
+              }
+              className="w-full rounded-md border px-2.5 py-1.5 text-[12.5px] outline-none disabled:opacity-50"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-strong)",
               }}
             >
-              <option value="auto">Auto (original)</option>
+              <option value="auto">
+                {isNonMediaLink ? "Original file" : "Auto (original)"}
+              </option>
               <option value="videoBest">Best Video (MP4)</option>
               <option value="video1080p">Video 1080p (MP4)</option>
               <option value="video720p">Video 720p (MP4)</option>

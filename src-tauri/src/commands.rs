@@ -384,8 +384,9 @@ pub fn reveal_in_explorer(
 pub async fn open_file_info_window(
     app: AppHandle,
     initial_url: Option<String>,
+    initial_format: Option<String>,
 ) -> Result<(), String> {
-    windows::open_file_info(&app, initial_url.as_deref())
+    windows::open_file_info(&app, initial_url.as_deref(), initial_format.as_deref())
 }
 
 #[tauri::command]

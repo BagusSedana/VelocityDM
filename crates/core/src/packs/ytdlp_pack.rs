@@ -2,11 +2,11 @@ use crate::error::CoreError;
 use crate::file_writer::sanitize_filename;
 use crate::models::{MediaFormat, RemoteFile};
 use crate::packs::{DownloadPack, DownloadRequest, DownloadResult, ProgressReport};
-use crate::platform::find_binary;
+use crate::platform::{find_binary, install_ffmpeg_binary, install_ytdlp_binary};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -71,11 +71,101 @@ impl YtDlpPack {
     fn resolve_ytdlp(&self) -> Result<PathBuf, CoreError> {
         find_binary("yt-dlp", self.app_data_dir.as_deref()).ok_or_else(|| {
             CoreError::Other(
-                "yt-dlp is not installed yet. Open Options -> Media & mirrors and click 'Install yt-dlp' (1-click setup)."
+                "yt-dlp is not installed yet. Open Options -> Media & mirrors and click 'Install yt-dlp + ffmpeg' (1-click setup)."
                     .to_string(),
             )
         })
     }
+
+    async fn resolve_or_install_ytdlp(
+        &self,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<PathBuf, CoreError> {
+        if let Ok(bin) = self.resolve_ytdlp() {
+            return Ok(bin);
+        }
+        let Some(dir) = self.app_data_dir.as_deref() else {
+            return self.resolve_ytdlp();
+        };
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(CoreError::Cancelled);
+                }
+                install_ytdlp_binary(dir).await
+            }
+            res = install_ytdlp_binary(dir) => res,
+        }
+    }
+
+    async fn resolve_or_install_ffmpeg(
+        &self,
+        ytdlp_bin: &Path,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<PathBuf>, CoreError> {
+        if let Some(bin) = find_binary("ffmpeg", self.app_data_dir.as_deref()) {
+            return Ok(Some(bin));
+        }
+        // Only auto-download ffmpeg for real production yt-dlp binaries (never during mock-script unit tests)
+        if !is_real_ytdlp_binary(ytdlp_bin) {
+            return Ok(None);
+        }
+        let Some(dir) = self.app_data_dir.as_deref() else {
+            return Ok(None);
+        };
+        let installed = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(CoreError::Cancelled);
+                }
+                install_ffmpeg_binary(dir).await
+            }
+            res = install_ffmpeg_binary(dir) => res,
+        };
+        match installed {
+            Ok(path) => Ok(Some(path)),
+            Err(err) => {
+                tracing::warn!("auto-install ffmpeg failed: {err}");
+                Ok(None)
+            }
+        }
+    }
+
+    fn append_js_runtime_if_available(&self, cmd: &mut Command, ytdlp_bin: &Path) {
+        if !is_real_ytdlp_binary(ytdlp_bin) {
+            return;
+        }
+        if find_binary("deno", self.app_data_dir.as_deref()).is_some() {
+            return;
+        }
+        if let Some(node) = find_binary("node", self.app_data_dir.as_deref()) {
+            cmd.args(["--js-runtimes", &format!("node:{}", node.display())]);
+        }
+    }
+}
+
+fn is_real_ytdlp_binary(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.len() >= 1_000_000)
+        .unwrap_or(false)
+}
+
+pub fn sanitize_media_title(title: &str, ext: &str) -> String {
+    // Replace path separators inside media titles (e.g. "OFFICIAL M/V", "AC/DC")
+    // BEFORE sanitize_filename so titles are never truncated at '/'.
+    let flattened = title.replace(['/', '\\'], "-");
+    let clean_ext = ext.trim().trim_start_matches('.');
+    if clean_ext.is_empty() {
+        sanitize_filename(&flattened)
+    } else {
+        sanitize_filename(&format!("{flattened}.{clean_ext}"))
+    }
+}
+
+pub fn escape_ytdlp_output_template(path: &Path) -> String {
+    path.to_string_lossy().replace('%', "%%")
 }
 
 fn append_safe_headers(cmd: &mut Command, headers: &BTreeMap<String, String>) {
@@ -125,10 +215,11 @@ impl DownloadPack for YtDlpPack {
         headers: &BTreeMap<String, String>,
     ) -> Result<RemoteFile, CoreError> {
         let bin = self.resolve_ytdlp()?;
-        let mut cmd = Command::new(bin);
+        let mut cmd = Command::new(&bin);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
+        self.append_js_runtime_if_available(&mut cmd, &bin);
         append_safe_headers(&mut cmd, headers);
         cmd.arg("--")
             .arg(url)
@@ -156,7 +247,7 @@ impl DownloadPack for YtDlpPack {
         Ok(RemoteFile {
             url: url.to_string(),
             final_url: url.to_string(),
-            filename: sanitize_filename(&format!("{title}.{ext}")),
+            filename: sanitize_media_title(title, ext),
             file_size: size,
             supports_range: false,
             etag: None,
@@ -170,32 +261,39 @@ impl DownloadPack for YtDlpPack {
             return Err(CoreError::Cancelled);
         }
 
-        let bin = self.resolve_ytdlp()?;
-        let mut cmd = Command::new(bin);
+        let mut cancel_rx = req.cancel_rx.clone();
+        let bin = self.resolve_or_install_ytdlp(&mut cancel_rx).await?;
+        let ffmpeg_bin = self
+            .resolve_or_install_ffmpeg(&bin, &mut cancel_rx)
+            .await?;
+
+        if req.media_format == MediaFormat::AudioMp3 && ffmpeg_bin.is_none() {
+            return Err(CoreError::Other(
+                "MP3 audio extraction requires ffmpeg. Open Options -> Media & mirrors and click 'Install yt-dlp + ffmpeg' (1-click setup)."
+                    .to_string(),
+            ));
+        }
+
+        let mut cmd = Command::new(&bin);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         cmd.args([
             "--newline",
             "--no-playlist",
-            "--no-warnings",
+            "--no-simulate",
+            "--progress",
+            "--progress-delta",
+            "0.25",
             "--force-overwrites",
             "--print",
             "after_move:VDM_FINAL:%(filepath)s",
             "--progress-template",
             "download:VDM_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s",
         ]);
+        self.append_js_runtime_if_available(&mut cmd, &bin);
 
-        let ffmpeg_bin = find_binary("ffmpeg", self.app_data_dir.as_deref());
-        if matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a)
-            && ffmpeg_bin.is_none()
-        {
-            return Err(CoreError::Other(
-                "MP3/M4A audio extraction requires ffmpeg. Install ffmpeg (Windows: 'winget install Gyan.FFmpeg', macOS: 'brew install ffmpeg') or place ffmpeg in VelocityDM's bin folder."
-                    .to_string(),
-            ));
-        }
-
+        let has_ffmpeg = ffmpeg_bin.is_some();
         if let Some(ffmpeg) = ffmpeg_bin {
             if let Some(dir) = ffmpeg.parent() {
                 cmd.arg("--ffmpeg-location").arg(dir);
@@ -214,49 +312,69 @@ impl DownloadPack for YtDlpPack {
                 ]);
             }
             MediaFormat::AudioM4a => {
-                cmd.args([
-                    "-x",
-                    "--audio-format",
-                    "m4a",
-                    "--audio-quality",
-                    "0",
-                    "--embed-metadata",
-                ]);
+                if has_ffmpeg {
+                    cmd.args([
+                        "-x",
+                        "--audio-format",
+                        "m4a",
+                        "--audio-quality",
+                        "0",
+                        "--embed-metadata",
+                    ]);
+                } else {
+                    // Direct M4A stream fallback when ffmpeg is unavailable offline
+                    cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio"]);
+                }
             }
             MediaFormat::Video1080p => {
-                cmd.args([
-                    "-f",
-                    "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
-                    "--merge-output-format",
-                    "mp4",
-                ]);
+                if has_ffmpeg {
+                    cmd.args([
+                        "-f",
+                        "bestvideo[vcodec^=avc1][height<=1080]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                        "--merge-output-format",
+                        "mp4",
+                    ]);
+                } else {
+                    cmd.args(["-f", "best[height<=1080][ext=mp4]/best[height<=1080]/best"]);
+                }
             }
             MediaFormat::Video720p => {
-                cmd.args([
-                    "-f",
-                    "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-                    "--merge-output-format",
-                    "mp4",
-                ]);
+                if has_ffmpeg {
+                    cmd.args([
+                        "-f",
+                        "bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+                        "--merge-output-format",
+                        "mp4",
+                    ]);
+                } else {
+                    cmd.args(["-f", "best[height<=720][ext=mp4]/best[height<=720]/best"]);
+                }
             }
             MediaFormat::VideoBest => {
-                cmd.args([
-                    "-f",
-                    "bestvideo+bestaudio/best",
-                    "--merge-output-format",
-                    "mp4",
-                ]);
+                if has_ffmpeg {
+                    cmd.args([
+                        "-f",
+                        "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo+bestaudio/best",
+                        "--merge-output-format",
+                        "mp4",
+                    ]);
+                } else {
+                    cmd.args(["-f", "best[ext=mp4]/best"]);
+                }
             }
             MediaFormat::Auto => {
-                if let Some(ext) = req
-                    .target_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase())
-                {
-                    if matches!(ext.as_str(), "mp4" | "mkv" | "webm") {
-                        cmd.args(["--merge-output-format", &ext]);
+                if has_ffmpeg {
+                    let ext = req
+                        .target_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase());
+                    if ext.as_deref() == Some("mp4") {
+                        cmd.args(["--merge-output-format", "mp4"]);
                     }
+                } else if is_real_ytdlp_binary(&bin) {
+                    // Without ffmpeg, never request split video+audio streams that cannot merge
+                    cmd.args(["-f", "best[ext=mp4]/best"]);
                 }
             }
         }
@@ -268,13 +386,21 @@ impl DownloadPack for YtDlpPack {
 
         append_safe_headers(&mut cmd, &req.headers);
 
+        let escaped_out = escape_ytdlp_output_template(&req.target_path);
         cmd.arg("-o")
-            .arg(&req.target_path)
+            .arg(&escaped_out)
             .arg("--")
             .arg(&req.url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+
+        // Remove any 0-byte reserved placeholder before spawning yt-dlp so post-processors never clash with an empty target file
+        if let Ok(md) = std::fs::metadata(&req.target_path) {
+            if md.len() == 0 {
+                let _ = std::fs::remove_file(&req.target_path);
+            }
+        }
 
         let mut child = cmd.spawn()?;
         let stdout = child
@@ -300,7 +426,6 @@ impl DownloadPack for YtDlpPack {
 
         let mut reader = BufReader::new(stdout);
         let mut line_buf = Vec::new();
-        let mut cancel_rx = req.cancel_rx.clone();
         let mut reported_final_path: Option<PathBuf> = None;
 
         loop {
@@ -378,9 +503,16 @@ impl DownloadPack for YtDlpPack {
             .map(|m| m.len())
             .unwrap_or(0);
         if final_size == 0 {
-            return Err(CoreError::Other(
-                "yt-dlp finished without producing a non-empty media file".to_string(),
-            ));
+            let detail = if stderr_text.trim().is_empty() {
+                "yt-dlp finished without producing a non-empty media file. Open Options -> Media & mirrors and click 'Install yt-dlp + ffmpeg'."
+                    .to_string()
+            } else {
+                format!(
+                    "yt-dlp finished without producing a non-empty media file ({})",
+                    stderr_text.trim()
+                )
+            };
+            return Err(CoreError::Other(detail));
         }
 
         // Remove the unused 0-byte placeholder if yt-dlp wrote a merged file under another extension

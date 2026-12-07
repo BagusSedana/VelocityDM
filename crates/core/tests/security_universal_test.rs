@@ -9,7 +9,9 @@ use velocity_core::engine::Engine;
 use velocity_core::events::EngineEvent;
 use velocity_core::models::{AddTaskOptions, AppSettings, MediaFormat, SecurityStatus};
 use velocity_core::packs::gdrive_pack::{extract_gdrive_file_id, parse_gdrive_confirm_url};
-use velocity_core::packs::ytdlp_pack::YtDlpPack;
+use velocity_core::packs::ytdlp_pack::{
+    escape_ytdlp_output_template, sanitize_media_title, YtDlpPack,
+};
 use velocity_core::packs::DownloadPack;
 use velocity_core::security::{
     detect_magic_bytes, has_suspicious_filename, is_extension_spoofed, needs_deep_av_scan,
@@ -124,6 +126,20 @@ fn test_google_drive_and_universal_media_pack_matching() {
     assert!(ytdlp.matches("https://old.reddit.com/r/videos/comments/abc/demo"));
     assert!(ytdlp.matches("https://vt.tiktok.com/ZS8abc123/"));
     assert!(ytdlp.matches("https://x.com/user/status/123456"));
+
+    // Media titles containing '/' (e.g. "OFFICIAL M/V") must NEVER be truncated at '/'
+    assert_eq!(
+        sanitize_media_title("LE SSERAFIM (르세라핌) 'ANTIFRAGILE' OFFICIAL M/V", "webm"),
+        "LE SSERAFIM (르세라핌) 'ANTIFRAGILE' OFFICIAL M-V.webm"
+    );
+    assert_eq!(
+        sanitize_media_title("AC/DC - Back In Black (100% Live)", "mp3"),
+        "AC-DC - Back In Black (100% Live).mp3"
+    );
+    assert_eq!(
+        escape_ytdlp_output_template(std::path::Path::new("C:\\Downloads\\100% Pure.mp3")),
+        "C:\\Downloads\\100%% Pure.mp3"
+    );
 }
 
 #[tokio::test]

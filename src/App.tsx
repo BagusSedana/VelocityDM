@@ -1,4 +1,5 @@
 import React from "react";
+import type { MediaFormat } from "@protocol/index";
 import { MainWindow } from "@/windows/MainWindow";
 import { FileInfoWindow } from "@/windows/FileInfoWindow";
 import { ProgressWindow } from "@/windows/ProgressWindow";
@@ -44,7 +45,20 @@ export default function App() {
   let content: React.ReactNode = <MainWindow />;
   if (view === "file-info") {
     const initialUrl = params.get("url") ?? undefined;
-    content = <FileInfoWindow initialUrl={initialUrl} />;
+    const rawFmt = params.get("format") as MediaFormat | null;
+    const validFormats: MediaFormat[] = [
+      "auto",
+      "videoBest",
+      "video1080p",
+      "video720p",
+      "audioMp3",
+      "audioM4a",
+    ];
+    const initialFormat =
+      rawFmt && validFormats.includes(rawFmt) ? rawFmt : undefined;
+    content = (
+      <FileInfoWindow initialUrl={initialUrl} initialFormat={initialFormat} />
+    );
   } else if (view === "progress") {
     const taskId = params.get("taskId") ?? "";
     content = <ProgressWindow taskId={taskId} />;

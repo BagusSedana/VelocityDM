@@ -23,7 +23,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
             "add_url" => {
                 let handle = app.clone();
                 std::thread::spawn(move || {
-                    let _ = windows::open_file_info(&handle, None);
+                    let _ = windows::open_file_info(&handle, None, None);
                 });
             }
             "drop_basket" => {

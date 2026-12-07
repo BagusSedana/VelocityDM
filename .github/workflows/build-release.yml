@@ -87,23 +87,25 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          VER=$(node -p "require('./package.json').version")
           npx tauri build --target aarch64-apple-darwin --bundles app
           mkdir -p dist-artifacts
           APP_PATH="target/aarch64-apple-darwin/release/bundle/macos/VelocityDM.app"
           codesign --force --deep --sign - "$APP_PATH"
-          tar -czf "dist-artifacts/VelocityDM-0.2.0-macOS-AppleSilicon.app.tar.gz" -C "target/aarch64-apple-darwin/release/bundle/macos" "VelocityDM.app"
+          tar -czf "dist-artifacts/VelocityDM-${VER}-macOS-AppleSilicon.app.tar.gz" -C "target/aarch64-apple-darwin/release/bundle/macos" "VelocityDM.app"
           mkdir -p dmg-stage
           cp -R "$APP_PATH" dmg-stage/
           ln -s /Applications dmg-stage/Applications
-          hdiutil create -volname "VelocityDM" -srcfolder dmg-stage -ov -format UDZO "dist-artifacts/VelocityDM-0.2.0-macOS-AppleSilicon.dmg"
+          hdiutil create -volname "VelocityDM" -srcfolder dmg-stage -ov -format UDZO "dist-artifacts/VelocityDM-${VER}-macOS-AppleSilicon.dmg"
 
       - name: Build Windows x64 standalone .exe + NSIS/MSI installers
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $VER = (Get-Content package.json -Raw | ConvertFrom-Json).version
           npx.cmd tauri build --target x86_64-pc-windows-msvc
           New-Item -ItemType Directory -Force -Path dist-artifacts | Out-Null
-          Copy-Item "target\x86_64-pc-windows-msvc\release\velocity-dm.exe" "dist-artifacts\VelocityDM-0.2.0-Windows-x64-portable.exe"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\velocity-dm.exe" "dist-artifacts\VelocityDM-$VER-Windows-x64-portable.exe"
           Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\nsis\*.exe" -ErrorAction SilentlyContinue | Copy-Item -Destination dist-artifacts
           Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | Copy-Item -Destination dist-artifacts
 

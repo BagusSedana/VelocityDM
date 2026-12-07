@@ -1,9 +1,18 @@
 use crate::error::CoreError;
 use crate::models::PostQueueAction;
+use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
 use url::Url;
+
+static TOOLCHAIN_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn toolchain_lock() -> &'static Mutex<()> {
+    TOOLCHAIN_INSTALL_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 const MIRROR_HOSTS: &[&str] = &[
     "github.com",
@@ -118,6 +127,7 @@ pub fn apply_download_quarantine(path: &Path, source_url: &str) {
 
 /// Downloads the official `yt-dlp` binary for the current OS/architecture into `{app_data_dir}/bin/`.
 pub async fn install_ytdlp_binary(app_data_dir: &Path) -> Result<PathBuf, CoreError> {
+    let _guard = toolchain_lock().lock().await;
     let bin_dir = app_data_dir.join("bin");
     std::fs::create_dir_all(&bin_dir)?;
 
@@ -170,6 +180,113 @@ pub async fn install_ytdlp_binary(app_data_dir: &Path) -> Result<PathBuf, CoreEr
     }
     .await;
     if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&tmp_path, perms)?;
+    }
+
+    let _ = std::fs::remove_file(&final_path);
+    std::fs::rename(&tmp_path, &final_path)?;
+    Ok(final_path)
+}
+
+/// Downloads a standalone static `ffmpeg` binary for the current OS/architecture into `{app_data_dir}/bin/`.
+/// Uses gzip-compressed static builds (~19 MB on Apple Silicon macOS, ~29.5 MB on Windows x64).
+pub async fn install_ffmpeg_binary(app_data_dir: &Path) -> Result<PathBuf, CoreError> {
+    let _guard = toolchain_lock().lock().await;
+    let bin_dir = app_data_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+
+    let (download_url, target_name) = if cfg!(target_os = "windows") {
+        (
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64.gz",
+            "ffmpeg.exe",
+        )
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        (
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz",
+            "ffmpeg",
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-x64.gz",
+            "ffmpeg",
+        )
+    } else if cfg!(target_arch = "aarch64") {
+        (
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-arm64.gz",
+            "ffmpeg",
+        )
+    } else {
+        (
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64.gz",
+            "ffmpeg",
+        )
+    };
+
+    let final_path = bin_dir.join(target_name);
+    if final_path.is_file() && std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        return Ok(final_path);
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent("VelocityDM/0.2")
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| CoreError::Other(e.to_string()))?;
+
+    let resp = client
+        .get(download_url)
+        .send()
+        .await
+        .map_err(|e| CoreError::Other(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(CoreError::Other(format!(
+            "Failed to download ffmpeg (HTTP {})",
+            resp.status().as_u16()
+        )));
+    }
+
+    let gz_path = bin_dir.join(format!("{target_name}.gz.tmp"));
+    let tmp_path = bin_dir.join(format!("{target_name}.tmp"));
+
+    let dl_res: Result<(), CoreError> = async {
+        let mut file = tokio::fs::File::create(&gz_path).await?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| CoreError::Other(e.to_string()))?;
+            file.write_all(&bytes).await?;
+        }
+        file.flush().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = dl_res {
+        let _ = std::fs::remove_file(&gz_path);
+        return Err(err);
+    }
+
+    let gz_for_unpack = gz_path.clone();
+    let tmp_for_unpack = tmp_path.clone();
+    let unpack_res = tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+        let gz_file = std::fs::File::open(&gz_for_unpack)?;
+        let mut decoder = GzDecoder::new(gz_file);
+        let mut out_file = std::fs::File::create(&tmp_for_unpack)?;
+        std::io::copy(&mut decoder, &mut out_file)?;
+        out_file.sync_all()?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| CoreError::Other(e.to_string()))?;
+
+    let _ = std::fs::remove_file(&gz_path);
+    if let Err(err) = unpack_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }

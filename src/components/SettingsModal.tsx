@@ -52,11 +52,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     setInstallMsg(null);
     try {
       const st = await installYtDlp();
-      setInstallMsg(
-        st.ytdlpPath
-          ? `Installed cleanly at ${st.ytdlpPath}`
-          : "Download completed.",
-      );
+      if (st.ytdlpPath && st.ffmpegPath) {
+        setInstallMsg("Ready! Both yt-dlp and ffmpeg are installed cleanly.");
+      } else if (st.ytdlpPath) {
+        setInstallMsg(`Installed yt-dlp at ${st.ytdlpPath}`);
+      } else {
+        setInstallMsg("Media toolchain installation completed.");
+      }
     } catch (err) {
       setInstallMsg(`Install failed: ${String(err)}`);
     } finally {
@@ -523,7 +525,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     ) : (
                       <Download size={13} />
                     )}
-                    {toolchain.ytdlpPath ? "Update yt-dlp" : "Install yt-dlp"}
+                    {toolchain.ytdlpPath && toolchain.ffmpegPath
+                      ? "Update yt-dlp + ffmpeg"
+                      : "Install yt-dlp + ffmpeg"}
                   </button>
                 </div>
 
@@ -563,9 +567,12 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                           ? "var(--emerald)"
                           : "var(--text-secondary)",
                       }}
-                      title={toolchain.ffmpegPath ?? "Optional (for MP3/MP4 merge)"}
+                      title={
+                        toolchain.ffmpegPath ??
+                        "Required for YouTube HD MP4 merge & MP3 (auto-installed)"
+                      }
                     >
-                      {toolchain.ffmpegPath ?? "Optional (install via winget / brew)"}
+                      {toolchain.ffmpegPath ?? "Auto-installed on 1st download"}
                     </div>
                   </div>
                 </div>

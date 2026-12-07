@@ -25,6 +25,7 @@ url = "2.5"
 async-trait = "0.1"
 dirs = "6.0"
 tokio-tungstenite = "0.26"
+flate2 = "1.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

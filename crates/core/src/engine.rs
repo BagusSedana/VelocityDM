@@ -8,7 +8,7 @@ use crate::packs::gdrive_pack::GoogleDrivePack;
 use crate::packs::hls_pack::HlsPack;
 use crate::packs::http_pack::HttpPack;
 use crate::packs::ytdlp_pack::YtDlpPack;
-use crate::platform::{find_binary, install_ytdlp_binary};
+use crate::platform::{find_binary, install_ffmpeg_binary, install_ytdlp_binary};
 use crate::services::bridge_service::{BrowserBridgeService, CANDIDATE_BRIDGE_PORTS};
 use crate::services::category_service::CategoryService;
 use crate::services::pack_registry::PackRegistry;
@@ -202,6 +202,9 @@ impl Engine {
 
     pub async fn install_ytdlp(&self) -> Result<ToolchainStatus, CoreError> {
         let _ = install_ytdlp_binary(&self.data_dir).await?;
+        if find_binary("ffmpeg", Some(&self.data_dir)).is_none() {
+            let _ = install_ffmpeg_binary(&self.data_dir).await?;
+        }
         Ok(self.get_toolchain_status())
     }
 

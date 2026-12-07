@@ -10,6 +10,7 @@ import type {
   ChecksumAlgorithm,
   DownloadQueueDto,
   EngineEventDto,
+  MediaFormat,
   RemoteFileDto,
   SecurityReportDto,
   TaskDto,
@@ -68,7 +69,7 @@ interface EngineStore {
   relinkTask: (id: string, newUrl: string) => Promise<TaskDto>;
   openFile: (id: string) => Promise<void>;
   revealInExplorer: (id: string) => Promise<void>;
-  openFileInfoWindow: (initialUrl?: string) => Promise<void>;
+  openFileInfoWindow: (initialUrl?: string, initialFormat?: MediaFormat) => Promise<void>;
   openProgressWindow: (taskId: string) => Promise<void>;
   toggleDropBasketWindow: () => Promise<boolean>;
   resolveCategoryFolder: (categoryId: string) => Promise<string>;
@@ -425,9 +426,12 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
     }
   },
 
-  openFileInfoWindow: async (initialUrl) => {
+  openFileInfoWindow: async (initialUrl, initialFormat) => {
     try {
-      await invoke("open_file_info_window", { initialUrl: initialUrl ?? null });
+      await invoke("open_file_info_window", {
+        initialUrl: initialUrl ?? null,
+        initialFormat: initialFormat ?? null,
+      });
     } catch (err) {
       set({ errorBanner: String(err) });
     }

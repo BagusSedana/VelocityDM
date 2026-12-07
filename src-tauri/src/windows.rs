@@ -24,11 +24,18 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
-pub fn open_file_info(app: &AppHandle, initial_url: Option<&str>) -> Result<(), String> {
+pub fn open_file_info(
+    app: &AppHandle,
+    initial_url: Option<&str>,
+    initial_format: Option<&str>,
+) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("file-info") {
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
+        if let Some(f) = initial_format.filter(|s| !s.trim().is_empty()) {
+            let _ = existing.emit("file-info-format", f);
+        }
         if let Some(u) = initial_url.filter(|s| !s.trim().is_empty()) {
             let _ = existing.emit("file-info-url", u);
         }
@@ -41,10 +48,15 @@ pub fn open_file_info(app: &AppHandle, initial_url: Option<&str>) -> Result<(), 
         path.push_str("&url=");
         path.push_str(&encoded);
     }
+    if let Some(f) = initial_format.filter(|s| !s.trim().is_empty()) {
+        let encoded = url::form_urlencoded::byte_serialize(f.as_bytes()).collect::<String>();
+        path.push_str("&format=");
+        path.push_str(&encoded);
+    }
 
     WebviewWindowBuilder::new(app, "file-info", WebviewUrl::App(path.into()))
         .title("Download File Info — VelocityDM")
-        .inner_size(600.0, 540.0)
+        .inner_size(600.0, 560.0)
         .min_inner_size(540.0, 500.0)
         .background_color(window_bg_color(app))
         .resizable(true)

@@ -193,8 +193,11 @@ export function MainWindow() {
   }, [settings?.clipboardMonitorEnabled, openFileInfoWindow]);
 
   const detectedSource = useMemo(() => detectUrlSource(quickUrl), [quickUrl]);
-  const effectiveQuickFormat: MediaFormat =
-    detectedSource?.kind === "media" ? quickFormat : "auto";
+  const isNonMediaLink =
+    detectedSource !== null && detectedSource.kind !== "media";
+  const effectiveQuickFormat: MediaFormat = isNonMediaLink
+    ? "auto"
+    : quickFormat;
 
   const handleQuickDownload = async () => {
     const clean = quickUrl.trim();
@@ -208,7 +211,6 @@ export function MainWindow() {
         startImmediately: true,
       });
       setQuickUrl("");
-      setQuickFormat("auto");
       setSelectedTaskIds([created.id]);
     } catch (err) {
       useEngineStore.setState({ errorBanner: String(err) });
@@ -404,23 +406,30 @@ export function MainWindow() {
             )}
           </div>
 
-          {/* Inline Video / Audio Format Selector (active for media platforms) */}
+          {/* Inline Video / Audio Format Selector (always selectable for empty or media links) */}
           <select
+            aria-label="Output format"
             value={effectiveQuickFormat}
-            disabled={detectedSource !== null && detectedSource.kind !== "media"}
+            disabled={isNonMediaLink}
             onChange={(e) => setQuickFormat(e.target.value as MediaFormat)}
             title={
-              detectedSource !== null && detectedSource.kind !== "media"
+              isNonMediaLink
                 ? "Direct & Google Drive links always preserve their original file format"
-                : "Output format for YouTube / SoundCloud / video links"
+                : "Choose MP4 video or MP3/M4A audio format for YouTube, SoundCloud, TikTok & media links"
             }
             className="h-[34px] rounded-lg border px-2.5 text-[12.5px] outline-none disabled:opacity-50"
             style={{
               backgroundColor: "var(--bg-canvas)",
-              borderColor: "var(--border-strong)",
+              borderColor:
+                !isNonMediaLink && quickFormat !== "auto"
+                  ? "var(--accent)"
+                  : "var(--border-strong)",
+              color: "var(--text-primary)",
             }}
           >
-            <option value="auto">Auto format</option>
+            <option value="auto">
+              {isNonMediaLink ? "Original file" : "Auto format"}
+            </option>
             <option value="videoBest">Video Best (MP4)</option>
             <option value="video1080p">Video 1080p (MP4)</option>
             <option value="video720p">Video 720p (MP4)</option>
@@ -445,7 +454,12 @@ export function MainWindow() {
 
           <button
             type="button"
-            onClick={() => void openFileInfoWindow(quickUrl.trim() || undefined)}
+            onClick={() =>
+              void openFileInfoWindow(
+                quickUrl.trim() || undefined,
+                effectiveQuickFormat,
+              )
+            }
             title="Open full Download File Info dialog (choose folder, connections & queue)"
             className="inline-flex h-[34px] items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
             style={{
@@ -457,6 +471,46 @@ export function MainWindow() {
             Details
           </button>
         </div>
+
+        {/* 1-Click MP4 / MP3 Quick Picker Pill Bar when a Media Link is Pasted */}
+        {detectedSource?.kind === "media" && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px]">
+            <span className="font-medium text-[var(--text-secondary)]">
+              {detectedSource.label} format:
+            </span>
+            {(
+              [
+                ["videoBest", "Best MP4"],
+                ["video1080p", "1080p MP4"],
+                ["video720p", "720p MP4"],
+                ["audioMp3", "Audio MP3"],
+                ["audioM4a", "Audio M4A"],
+                ["auto", "Auto"],
+              ] as const
+            ).map(([fmt, label]) => {
+              const active = quickFormat === fmt;
+              return (
+                <button
+                  key={fmt}
+                  type="button"
+                  onClick={() => setQuickFormat(fmt)}
+                  className="rounded-full border px-2.5 py-0.5 font-medium transition-colors"
+                  style={{
+                    backgroundColor: active
+                      ? "var(--accent)"
+                      : "var(--bg-canvas)",
+                    borderColor: active
+                      ? "var(--accent)"
+                      : "var(--border-strong)",
+                    color: active ? "#ffffff" : "var(--text-secondary)",
+                  }}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Clean Secondary Action Strip */}
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
@@ -843,20 +897,31 @@ export function MainWindow() {
                       : `${primaryTask.connections} connections`}
                   </span>
                   {primaryTask.status === "failed" && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const nextOpen = !relinkOpen;
-                        setRelinkUrl(primaryTask.url);
-                        setRelinkOpen(nextOpen);
-                        void setRelinkCaptureTask(nextOpen ? primaryTask.id : null);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
-                      style={{ borderColor: "var(--amber)", color: "var(--amber)" }}
-                    >
-                      <Link2 size={13} />
-                      Refresh address
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void startTask(primaryTask.id)}
+                        className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-semibold text-white hover:opacity-90"
+                        style={{ backgroundColor: "var(--accent)" }}
+                      >
+                        <RefreshCw size={12} />
+                        Retry
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextOpen = !relinkOpen;
+                          setRelinkUrl(primaryTask.url);
+                          setRelinkOpen(nextOpen);
+                          void setRelinkCaptureTask(nextOpen ? primaryTask.id : null);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--amber)", color: "var(--amber)" }}
+                      >
+                        <Link2 size={13} />
+                        Refresh address
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
