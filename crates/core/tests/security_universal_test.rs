@@ -9,6 +9,9 @@ use velocity_core::engine::Engine;
 use velocity_core::events::EngineEvent;
 use velocity_core::models::{AddTaskOptions, AppSettings, MediaFormat, SecurityStatus};
 use velocity_core::packs::gdrive_pack::{extract_gdrive_file_id, parse_gdrive_confirm_url};
+use velocity_core::packs::http_pack::{
+    extract_html_embedded_media_url, looks_like_html_gate_page,
+};
 use velocity_core::packs::ytdlp_pack::{
     escape_ytdlp_output_template, sanitize_media_title, YtDlpPack,
 };
@@ -83,6 +86,13 @@ async fn test_security_scan_flags_spoofed_mp4_immediately_and_fast_passes_real_m
     let unverified_exe = scan_downloaded_file(&exe_path, "installer.exe", "https://cdn.example/installer.exe", &settings).await;
     assert_eq!(unverified_exe.status, SecurityStatus::Warning);
 
+    // HTML webpage accidentally saved as .mp4 MUST be Warning, never falsely Clean
+    let html_mp4_path = dir.path().join("broken_wrapper.mp4");
+    std::fs::write(&html_mp4_path, b"<!DOCTYPE html><html><title>Are you a human?</title></html>").unwrap();
+    let html_report = scan_downloaded_file(&html_mp4_path, "broken_wrapper.mp4", "https://host.example/broken.mp4", &settings).await;
+    assert_eq!(html_report.status, SecurityStatus::Warning);
+    assert_eq!(html_report.magic_type.as_deref(), Some("HTML Webpage"));
+
     let good_path = dir.path().join("podcast.mp3");
     std::fs::write(&good_path, b"ID3\x03\x00\x00\x00\x00\x00\x10sample-mp3-audio-frames").unwrap();
     let ok_report = scan_downloaded_file(&good_path, "podcast.mp3", "https://cdn.example/p.mp3", &settings).await;
@@ -150,6 +160,169 @@ fn test_google_drive_and_universal_media_pack_matching() {
         "https://open.spotify.com/track/3hEfpBHxgieRLz4t3kLNEg"
     );
     assert!(velocity_core::platform::canonicalize_spotify_url("https://evil.example/track/123").is_err());
+
+    // HTML video player wrapper extraction (e.g. cdn.vifey.de Plyr wrapper with multiline <source> and #t=0.1)
+    let vifey_html = r#"<!DOCTYPE html><html><body><video id="p" playsinline>
+        <source
+            src="https://cdn2.slicedrive.com/rujPCMi41.mp4#t=0.1"
+            type="video/mp4"
+        >
+    </video></body></html>"#;
+    assert_eq!(
+        extract_html_embedded_media_url("https://cdn.vifey.de/rujPCMi41.mp4", vifey_html).as_deref(),
+        Some("https://cdn2.slicedrive.com/rujPCMi41.mp4")
+    );
+    assert_eq!(
+        extract_html_embedded_media_url(
+            "https://example.com/watch/1",
+            r#"<html><video src="/cdn/clip.webm#t=2"></video></html>"#
+        )
+        .as_deref(),
+        Some("https://example.com/cdn/clip.webm")
+    );
+    assert!(looks_like_html_gate_page(
+        "<html><head><title>workupload - Are you a human?</title></head></html>"
+    ));
+    assert!(!looks_like_html_gate_page(vifey_html));
+}
+
+#[tokio::test]
+async fn test_http_pack_unwraps_html_video_wrapper_and_rejects_human_verification_gate() {
+    use axum::{http::header, routing::get, Router};
+    use tokio::net::TcpListener;
+
+    let video_bytes: Vec<u8> = {
+        let mut v = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00".to_vec();
+        v.extend_from_slice(&common::generate_pattern(16 * 1024, 77));
+        v
+    };
+    let expected_video = video_bytes.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let real_video_url = format!("{base}/real/video.mp4");
+    let wrapper_html = format!(
+        "<!DOCTYPE html><html><body><video><source src=\"{real_video_url}#t=0.1\" type=\"video/mp4\"></video></body></html>"
+    );
+
+    let app = Router::new()
+        .route(
+            "/wrapper/clip.mp4",
+            get(move || {
+                let body = wrapper_html.clone();
+                async move { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body) }
+            }),
+        )
+        .route(
+            "/real/video.mp4",
+            get(move || {
+                let body = video_bytes.clone();
+                async move { ([(header::CONTENT_TYPE, "video/mp4")], body) }
+            }),
+        )
+        .route(
+            "/download/gate123",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html><head><title>workupload - Are you a human?</title></head><body>Verify</body></html>",
+                )
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+    let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
+    let mut settings = engine.get_settings().unwrap();
+    settings.security_hash_lookup_enabled = false;
+    settings.security_deep_av_for_executables = false;
+    engine.save_settings(settings).await.unwrap();
+
+    // 1. HTML player wrapper URL automatically unwraps and downloads the real MP4 video bytes!
+    let mut rx = engine.subscribe();
+    let task = engine
+        .add_task(AddTaskOptions {
+            url: format!("{base}/wrapper/clip.mp4"),
+            referer_url: None,
+            filename: None,
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: None,
+            media_format: None,
+            connections: Some(2),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: true,
+            probed: None,
+        })
+        .await
+        .unwrap();
+
+    let done = timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::TaskCompleted { task: t }) if t.id == task.id => return t,
+                Ok(EngineEvent::TaskFailed { task: t, error }) if t.id == task.id => {
+                    panic!("wrapper video download failed: {error}");
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("event bus closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("wrapped video must complete");
+
+    let on_disk = std::fs::read(done.target_path()).unwrap();
+    assert_eq!(on_disk, expected_video);
+
+    // 2. CAPTCHA / human-verification HTML gate fails with actionable Browser Extension hint!
+    let gate_task = engine
+        .add_task(AddTaskOptions {
+            url: format!("{base}/download/gate123"),
+            referer_url: None,
+            filename: None,
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: None,
+            media_format: None,
+            connections: Some(1),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: true,
+            probed: None,
+        })
+        .await
+        .unwrap();
+
+    let gate_err = timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::TaskFailed { task: t, error }) if t.id == gate_task.id => {
+                    return error;
+                }
+                Ok(EngineEvent::TaskCompleted { task: t }) if t.id == gate_task.id => {
+                    panic!("CAPTCHA HTML gate page must NOT complete as a valid file");
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("event bus closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("CAPTCHA gate task must fail cleanly");
+    assert!(
+        gate_err.to_ascii_lowercase().contains("browser extension"),
+        "expected helpful browser extension guidance, got: {gate_err}"
+    );
 }
 
 #[tokio::test]

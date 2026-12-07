@@ -27,6 +27,7 @@ pub enum MagicKind {
     JpegImage,
     GifImage,
     WebpImage,
+    HtmlDocument,
     Unknown,
 }
 
@@ -51,6 +52,7 @@ impl MagicKind {
             MagicKind::JpegImage => Some("JPEG Image"),
             MagicKind::GifImage => Some("GIF Image"),
             MagicKind::WebpImage => Some("WebP Image"),
+            MagicKind::HtmlDocument => Some("HTML Webpage"),
             MagicKind::Unknown => None,
         }
     }
@@ -170,6 +172,9 @@ pub fn detect_magic_bytes(header: &[u8]) -> MagicKind {
             || lower.contains("downloadstring(")
         {
             return MagicKind::ShellOrBatchScript;
+        }
+        if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+            return MagicKind::HtmlDocument;
         }
     }
 
@@ -463,6 +468,13 @@ pub async fn scan_downloaded_file(
     let magic_label = magic.label().map(str::to_string);
     let suspicious_filename = has_suspicious_filename(filename);
     let spoofing_detected = is_extension_spoofed(filename, &magic);
+    let file_ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let unexpected_html_page = magic == MagicKind::HtmlDocument
+        && !matches!(file_ext.as_str(), "html" | "htm" | "xhtml" | "xml" | "svg");
 
     // Layer 2: Zero-upload hash reputation lookup
     let (rep_checked, rep_source, rep_hits, rep_alert) = if settings.security_hash_lookup_enabled {
@@ -503,6 +515,11 @@ pub async fn scan_downloaded_file(
         (
             SecurityStatus::Warning,
             "Caution: Suspicious double extension or hidden Unicode filename detected".to_string(),
+        )
+    } else if unexpected_html_page {
+        (
+            SecurityStatus::Warning,
+            "Downloaded content is an HTML webpage, not the actual file (use the VelocityDM Browser Extension if this site requires verification)".to_string(),
         )
     } else if deep_needed && !av_scanned && !rep_checked {
         (

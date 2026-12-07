@@ -13,8 +13,245 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::time::sleep;
+use url::Url;
 
 pub const MIN_SPLIT_BYTES: u64 = 512 * 1024; // 512 KiB
+const MAX_HTML_SNIFF_BYTES: usize = 256 * 1024; // 256 KiB
+
+const DIRECT_MEDIA_EXTS: &[&str] = &[
+    "mp4", "webm", "mkv", "mov", "m4v", "avi", "flv", "mp3", "m4a", "ogg", "wav", "flac", "aac",
+    "opus",
+];
+
+const NON_HTML_BINARY_EXTS: &[&str] = &[
+    "mp4", "webm", "mkv", "mov", "m4v", "avi", "flv", "ts", "mp3", "m4a", "ogg", "wav", "flac",
+    "aac", "opus", "zip", "rar", "7z", "tar", "gz", "xz", "zst", "exe", "msi", "iso", "dmg", "pkg",
+    "apk", "deb", "rpm", "bin", "pdf", "doc", "docx",
+];
+
+fn is_html_content_type(ct: Option<&str>) -> bool {
+    let Some(raw) = ct else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("text/html") || lower.starts_with("application/xhtml+xml")
+}
+
+fn url_has_html_ext(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let lower = parsed.path().to_ascii_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml")
+}
+
+fn url_expects_non_html_file(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let last = parsed
+        .path_segments()
+        .and_then(|s| s.filter(|p| !p.is_empty()).last())
+        .unwrap_or("");
+    let Some(ext) = last.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) else {
+        return false;
+    };
+    NON_HTML_BINARY_EXTS.contains(&ext.as_str())
+}
+
+fn extract_tag_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = attr_name.to_ascii_lowercase();
+    let mut pos = 0;
+
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let start = pos + rel;
+        let before_ok = start == 0
+            || bytes[start - 1].is_ascii_whitespace()
+            || bytes[start - 1] == b'<';
+        let after_idx = start + needle.len();
+        pos = after_idx;
+        if !before_ok {
+            continue;
+        }
+        // Skip optional whitespace before '='
+        let mut cur = after_idx;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= bytes.len() || bytes[cur] != b'=' {
+            continue;
+        }
+        cur += 1;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= bytes.len() {
+            return None;
+        }
+        let quote = bytes[cur];
+        if quote == b'"' || quote == b'\'' {
+            let val_start = cur + 1;
+            let rest = &tag[val_start..];
+            let end = rest.find(quote as char)?;
+            return Some(rest[..end].trim().to_string());
+        } else {
+            let rest = &tag[cur..];
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                .unwrap_or(rest.len());
+            return Some(rest[..end].trim().to_string());
+        }
+    }
+    None
+}
+
+fn normalize_candidate_media_url(page_url: &str, raw_src: &str) -> Option<String> {
+    let decoded = raw_src
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&#x2F;", "/");
+    if decoded.is_empty() {
+        return None;
+    }
+    let lower = decoded.to_ascii_lowercase();
+    if lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("javascript:")
+    {
+        return None;
+    }
+    let base = Url::parse(page_url).ok()?;
+    let mut resolved = base.join(&decoded).ok()?;
+    if !matches!(resolved.scheme(), "http" | "https") {
+        return None;
+    }
+    // Strip media playback fragments like `#t=0.1`
+    resolved.set_fragment(None);
+    let final_str = resolved.to_string();
+    if final_str == page_url {
+        return None;
+    }
+    // Do not try to download an HLS playlist as a raw binary via HttpPack
+    if resolved.path().to_ascii_lowercase().ends_with(".m3u8") {
+        return None;
+    }
+    Some(final_str)
+}
+
+fn url_has_direct_media_ext(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let last = parsed
+        .path_segments()
+        .and_then(|s| s.filter(|p| !p.is_empty()).last())
+        .unwrap_or("");
+    let Some(ext) = last.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) else {
+        return false;
+    };
+    DIRECT_MEDIA_EXTS.contains(&ext.as_str())
+}
+
+/// Extracts a direct `<source>`, `<video>`, `<audio>`, or `og:video` media URL embedded inside
+/// an HTML player wrapper page (e.g. `cdn.vifey.de`, Plyr/HTML5 wrappers).
+pub fn extract_html_embedded_media_url(page_url: &str, html: &str) -> Option<String> {
+    let mut best_source: Option<String> = None;
+    let mut best_video: Option<String> = None;
+    let mut best_meta: Option<String> = None;
+
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open..];
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..=close];
+        rest = &rest[close + 1..];
+
+        let tag_lower = tag.to_ascii_lowercase();
+        if tag_lower.starts_with("<source")
+            && tag_lower
+                .as_bytes()
+                .get(7)
+                .map(|b| b.is_ascii_whitespace() || *b == b'>')
+                .unwrap_or(false)
+        {
+            if let Some(src) = extract_tag_attr(tag, "src") {
+                if let Some(resolved) = normalize_candidate_media_url(page_url, &src) {
+                    let mime = extract_tag_attr(tag, "type")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if mime.starts_with("video/")
+                        || mime.starts_with("audio/")
+                        || url_has_direct_media_ext(&resolved)
+                    {
+                        best_source = Some(resolved);
+                        break;
+                    }
+                }
+            }
+        } else if (tag_lower.starts_with("<video") || tag_lower.starts_with("<audio"))
+            && tag_lower
+                .as_bytes()
+                .get(6)
+                .map(|b| b.is_ascii_whitespace() || *b == b'>')
+                .unwrap_or(false)
+        {
+            if best_video.is_none() {
+                if let Some(src) = extract_tag_attr(tag, "src") {
+                    if let Some(resolved) = normalize_candidate_media_url(page_url, &src) {
+                        best_video = Some(resolved);
+                    }
+                }
+            }
+        } else if tag_lower.starts_with("<meta")
+            && tag_lower
+                .as_bytes()
+                .get(5)
+                .map(|b| b.is_ascii_whitespace())
+                .unwrap_or(false)
+        {
+            if best_meta.is_none() {
+                let prop = extract_tag_attr(tag, "property")
+                    .or_else(|| extract_tag_attr(tag, "name"))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if matches!(
+                    prop.as_str(),
+                    "og:video" | "og:video:secure_url" | "og:video:url"
+                ) {
+                    if let Some(content) = extract_tag_attr(tag, "content") {
+                        if let Some(resolved) = normalize_candidate_media_url(page_url, &content) {
+                            if url_has_direct_media_ext(&resolved) {
+                                best_meta = Some(resolved);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    best_source.or(best_video).or(best_meta)
+}
+
+/// Detects HTML anti-bot / human-verification / challenge landing pages (e.g. workupload CAPTCHA,
+/// Cloudflare Turnstile) so VelocityDM does not silently save a 4 KB HTML error page as a finished download.
+pub fn looks_like_html_gate_page(html: &str) -> bool {
+    let sample = &html[..html.len().min(16 * 1024)];
+    let lower = sample.to_ascii_lowercase();
+    lower.contains("are you a human")
+        || lower.contains("checking your browser")
+        || lower.contains("just a moment...")
+        || lower.contains("cf-turnstile")
+        || lower.contains("challenges.cloudflare.com")
+        || lower.contains("g-recaptcha")
+        || lower.contains("h-captcha")
+        || lower.contains("enable javascript and cookies to continue")
+        || lower.contains("ddos-guard")
+}
 const META_FLUSH_INTERVAL: Duration = Duration::from_millis(1500);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_TRANSIENT_RETRIES: usize = 4;
@@ -282,6 +519,7 @@ impl HttpPack {
         &self,
         req: &DownloadRequest,
         remote: &RemoteFile,
+        headers: &BTreeMap<String, String>,
         writer: Arc<PositionalFileWriter>,
     ) -> Result<DownloadResult, CoreError> {
         writer.reset_to_size(remote.file_size)?;
@@ -297,7 +535,7 @@ impl HttpPack {
                 }
                 return Err(CoreError::Cancelled);
             }
-            res = self.transport.open_stream(&remote.final_url, &req.headers, None) => res?,
+            res = self.transport.open_stream(&remote.final_url, headers, None) => res?,
         };
 
         let total_size = resp.content_length.or(remote.file_size);
@@ -398,6 +636,70 @@ impl HttpPack {
             final_path: None,
         })
     }
+    async fn resolve_effective_remote(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        reject_html_gate: bool,
+    ) -> Result<(RemoteFile, BTreeMap<String, String>), CoreError> {
+        let remote = self.transport.probe(url, headers).await?;
+
+        if is_html_content_type(remote.content_type.as_deref())
+            && !url_has_html_ext(&remote.final_url)
+            && remote.file_size.unwrap_or(0) <= 2 * 1024 * 1024
+        {
+            if let Ok(mut stream_resp) =
+                self.transport.open_stream(&remote.final_url, headers, None).await
+            {
+                let mut html_bytes = Vec::new();
+                while let Some(chunk_res) = stream_resp.stream.next().await {
+                    let Ok(chunk) = chunk_res else {
+                        break;
+                    };
+                    let remain = MAX_HTML_SNIFF_BYTES.saturating_sub(html_bytes.len());
+                    if remain == 0 {
+                        break;
+                    }
+                    html_bytes.extend_from_slice(&chunk[..chunk.len().min(remain)]);
+                    if html_bytes.len() >= MAX_HTML_SNIFF_BYTES {
+                        break;
+                    }
+                }
+                let html = String::from_utf8_lossy(&html_bytes);
+
+                if let Some(media_url) =
+                    extract_html_embedded_media_url(&remote.final_url, &html)
+                {
+                    let mut merged_headers = headers.clone();
+                    let has_referer = merged_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("referer"));
+                    if !has_referer {
+                        merged_headers.insert("Referer".to_string(), remote.final_url.clone());
+                    }
+                    if let Ok(media_remote) =
+                        self.transport.probe(&media_url, &merged_headers).await
+                    {
+                        if !is_html_content_type(media_remote.content_type.as_deref()) {
+                            return Ok((media_remote, merged_headers));
+                        }
+                    }
+                }
+
+                if reject_html_gate
+                    && (looks_like_html_gate_page(&html)
+                        || url_expects_non_html_file(&remote.final_url))
+                {
+                    return Err(CoreError::Other(
+                        "Server returned an HTML webpage or human verification page instead of the actual file. Open this link in Chrome/Edge with the VelocityDM Browser Extension paired, finish any verification on the site, and click Download — VelocityDM will capture the real file automatically."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        Ok((remote, headers.clone()))
+    }
 }
 
 #[async_trait]
@@ -420,7 +722,8 @@ impl DownloadPack for HttpPack {
         url: &str,
         headers: &BTreeMap<String, String>,
     ) -> Result<RemoteFile, CoreError> {
-        self.transport.probe(url, headers).await
+        let (remote, _) = self.resolve_effective_remote(url, headers, false).await?;
+        Ok(remote)
     }
 
     async fn run_download(&self, req: DownloadRequest) -> Result<DownloadResult, CoreError> {
@@ -429,7 +732,7 @@ impl DownloadPack for HttpPack {
         }
 
         let mut probe_cancel = req.cancel_rx.clone();
-        let remote = tokio::select! {
+        let (remote, effective_headers) = tokio::select! {
             biased;
             _ = probe_cancel.changed() => {
                 if *probe_cancel.borrow() {
@@ -437,7 +740,7 @@ impl DownloadPack for HttpPack {
                 }
                 return Err(CoreError::Cancelled);
             }
-            res = self.transport.probe(&req.url, &req.headers) => res?,
+            res = self.resolve_effective_remote(&req.url, &req.headers, true) => res?,
         };
 
         let writer = Arc::new(PositionalFileWriter::open_existing(
@@ -451,7 +754,9 @@ impl DownloadPack for HttpPack {
             .file_size
             .filter(|&sz| sz > 0 && remote.supports_range)
         else {
-            return self.run_single_stream(&req, &remote, writer).await;
+            return self
+                .run_single_stream(&req, &remote, &effective_headers, writer)
+                .await;
         };
 
         let meta_path: PathBuf = meta_path_for(&req.target_path);
@@ -547,7 +852,7 @@ impl DownloadPack for HttpPack {
             let writer = Arc::clone(&writer);
             let limiter = Arc::clone(&req.speed_limiter);
             let url = remote.final_url.clone();
-            let headers = req.headers.clone();
+            let headers = effective_headers.clone();
             let cancel_tx = internal_cancel_tx.clone();
             let cancel_rx = internal_cancel_rx.clone();
             let expected_etag = remote.etag.clone();
@@ -594,7 +899,9 @@ impl DownloadPack for HttpPack {
 
         // Check if server rejected Range mid-flight and triggered single-stream fallback
         if coordinator.fallback_single.load(Ordering::SeqCst) && !*req.cancel_rx.borrow() {
-            return self.run_single_stream(&req, &remote, writer).await;
+            return self
+                .run_single_stream(&req, &remote, &effective_headers, writer)
+                .await;
         }
 
         // Flush final metadata state on cancel/error so resume is exact

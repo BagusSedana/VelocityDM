@@ -314,6 +314,19 @@ function shouldInterceptDownload(item: chrome.downloads.DownloadItem): boolean {
   if (ext && settings.interceptExtensions.length > 0) {
     return settings.interceptExtensions.includes(ext);
   }
+  const mime = (item.mime || "").toLowerCase();
+  if (
+    item.fileSize <= 0 &&
+    (mime === "application/octet-stream" ||
+      mime.startsWith("application/zip") ||
+      mime.startsWith("application/x-rar") ||
+      mime.startsWith("application/x-7z") ||
+      mime.startsWith("application/x-msdownload") ||
+      mime.startsWith("video/") ||
+      mime.startsWith("audio/"))
+  ) {
+    return true;
+  }
   return item.fileSize >= settings.minFileSizeBytes;
 }
 

@@ -28,10 +28,10 @@ export const DEFAULT_EXTENSION_SETTINGS: ExtensionSettings = {
   showVideoOverlay: true,
   minFileSizeBytes: 512 * 1024, // 512 KiB
   interceptExtensions: [
-    "zip", "rar", "7z", "tar", "gz", "xz", "zst",
-    "exe", "msi", "iso", "dmg", "apk", "deb", "rpm",
+    "zip", "rar", "7z", "tar", "gz", "xz", "zst", "001", "part",
+    "exe", "msi", "iso", "dmg", "pkg", "apk", "deb", "rpm", "bin",
     "mp4", "mkv", "webm", "avi", "mov", "flv", "ts", "m3u8",
-    "mp3", "flac", "wav", "aac", "ogg",
+    "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus",
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
   ],
   excludedDomains: [],
