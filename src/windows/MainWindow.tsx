@@ -31,6 +31,7 @@ import {
   ShieldCheck,
   ShieldAlert,
   RefreshCw,
+  ExternalLink,
 } from "lucide-react";
 import type { MediaFormat } from "@protocol/index";
 import { useEngineStore } from "@/stores/useEngineStore";
@@ -103,11 +104,13 @@ export function MainWindow() {
     openFileInfoWindow,
     openProgressWindow,
     toggleDropBasketWindow,
+    searchSpotifyInBrowser,
   } = useEngineStore();
 
   const [quickUrl, setQuickUrl] = useState("");
   const [quickFormat, setQuickFormat] = useState<MediaFormat>("auto");
   const [quickBusy, setQuickBusy] = useState(false);
+  const [spotifySearchBusy, setSpotifySearchBusy] = useState(false);
 
   const [relinkUrl, setRelinkUrl] = useState("");
   const [relinkOpen, setRelinkOpen] = useState(false);
@@ -509,6 +512,61 @@ export function MainWindow() {
                 </button>
               );
             })}
+          </div>
+        )}
+
+        {/* Spotify DRM Helper Strip: opens public title search on YouTube or SoundCloud in browser */}
+        {detectedSource?.kind === "drm_unsupported" && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+            <span className="text-[var(--text-secondary)]">
+              Spotify audio is DRM-protected and cannot be downloaded directly. Find the public track in your browser, then paste its YouTube or SoundCloud link here:
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={spotifySearchBusy}
+                onClick={async () => {
+                  setSpotifySearchBusy(true);
+                  clearError();
+                  try {
+                    await searchSpotifyInBrowser(quickUrl.trim(), "youtube");
+                  } finally {
+                    setSpotifySearchBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--bg-canvas)",
+                  borderColor: "var(--accent)",
+                  color: "var(--accent)",
+                }}
+              >
+                <ExternalLink size={11} />
+                {spotifySearchBusy ? "Opening..." : "Search on YouTube"}
+              </button>
+              <button
+                type="button"
+                disabled={spotifySearchBusy}
+                onClick={async () => {
+                  setSpotifySearchBusy(true);
+                  clearError();
+                  try {
+                    await searchSpotifyInBrowser(quickUrl.trim(), "soundcloud");
+                  } finally {
+                    setSpotifySearchBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--bg-canvas)",
+                  borderColor: "var(--border-strong)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <ExternalLink size={11} />
+                Search on SoundCloud
+              </button>
+            </div>
           </div>
         )}
 

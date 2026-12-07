@@ -125,6 +125,8 @@ pub fn run() {
             commands::open_file_info_window,
             commands::open_progress_window,
             commands::toggle_drop_basket_window,
+            commands::lookup_spotify_preview,
+            commands::open_search_in_browser,
         ])
         .build(tauri::generate_context!())
         .expect("error while building VelocityDM");

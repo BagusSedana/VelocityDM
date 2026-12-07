@@ -75,6 +75,10 @@ interface EngineStore {
   resolveCategoryFolder: (categoryId: string) => Promise<string>;
   listRecentFolders: () => Promise<string[]>;
   saveSettings: (settings: AppSettingsDto) => Promise<void>;
+  searchSpotifyInBrowser: (
+    spotifyUrl: string,
+    provider: "youtube" | "soundcloud",
+  ) => Promise<string>;
 }
 
 let unlistenEvents: UnlistenFn | null = null;
@@ -462,6 +466,19 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
       });
     } catch (err) {
       set({ errorBanner: String(err) });
+    }
+  },
+
+  searchSpotifyInBrowser: async (spotifyUrl, provider) => {
+    try {
+      const query = await invoke<string>("lookup_spotify_preview", {
+        url: spotifyUrl,
+      });
+      await invoke("open_search_in_browser", { provider, query });
+      return query;
+    } catch (err) {
+      set({ errorBanner: String(err) });
+      throw err;
     }
   },
 }));

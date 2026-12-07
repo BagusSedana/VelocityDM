@@ -140,6 +140,16 @@ fn test_google_drive_and_universal_media_pack_matching() {
         escape_ytdlp_output_template(std::path::Path::new("C:\\Downloads\\100% Pure.mp3")),
         "C:\\Downloads\\100%% Pure.mp3"
     );
+
+    // Spotify regional URL canonicalization for public oEmbed title search helper
+    assert_eq!(
+        velocity_core::platform::canonicalize_spotify_url(
+            "https://open.spotify.com/intl-id/track/3hEfpBHxgieRLz4t3kLNEg?si=400b12ce51f047b1"
+        )
+        .unwrap(),
+        "https://open.spotify.com/track/3hEfpBHxgieRLz4t3kLNEg"
+    );
+    assert!(velocity_core::platform::canonicalize_spotify_url("https://evil.example/track/123").is_err());
 }
 
 #[tokio::test]

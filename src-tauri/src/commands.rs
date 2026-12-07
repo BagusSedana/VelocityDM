@@ -398,3 +398,37 @@ pub async fn open_progress_window(app: AppHandle, task_id: String) -> Result<(),
 pub async fn toggle_drop_basket_window(app: AppHandle) -> Result<bool, String> {
     windows::toggle_drop_basket(&app)
 }
+
+#[tauri::command]
+pub async fn lookup_spotify_preview(url: String) -> Result<String, String> {
+    velocity_core::platform::lookup_spotify_public_query(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_search_in_browser(
+    app: AppHandle,
+    provider: String,
+    query: String,
+) -> Result<(), String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("Search query cannot be empty".to_string());
+    }
+    let search_url = match provider.as_str() {
+        "youtube" => url::Url::parse_with_params(
+            "https://www.youtube.com/results",
+            &[("search_query", trimmed)],
+        ),
+        "soundcloud" => {
+            url::Url::parse_with_params("https://soundcloud.com/search", &[("q", trimmed)])
+        }
+        _ => return Err(format!("Unsupported search provider: {provider}")),
+    }
+    .map_err(|e| e.to_string())?;
+
+    app.opener()
+        .open_url(search_url.as_str(), None::<&str>)
+        .map_err(|e| e.to_string())
+}

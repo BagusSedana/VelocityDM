@@ -70,6 +70,10 @@ describe("MainWindow MP4 / MP3 format selector regressions", () => {
           return { ytdlpPath: "C:\\bin\\yt-dlp.exe", ffmpegPath: "C:\\bin\\ffmpeg.exe" };
         case "add_task":
           return { id: "tsk_yt_1" };
+        case "lookup_spotify_preview":
+          return "About You The 1975";
+        case "open_search_in_browser":
+          return null;
         default:
           return null;
       }
@@ -121,5 +125,25 @@ describe("MainWindow MP4 / MP3 format selector regressions", () => {
     });
     expect(select.disabled).toBe(true);
     expect(select.value).toBe("auto");
+
+    // 6. Pasting a Spotify DRM link keeps Download disabled and offers Search on YouTube shortcut
+    fireEvent.change(urlInput, {
+      target: {
+        value:
+          "https://open.spotify.com/intl-id/track/3hEfpBHxgieRLz4t3kLNEg?si=400b12ce51f047b1",
+      },
+    });
+    expect(getByText("Spotify (DRM protected)")).toBeTruthy();
+    fireEvent.click(getByText("Search on YouTube"));
+    await waitFor(() => {
+      const openCall = invokeMock.mock.calls.find(
+        (c) => c[0] === "open_search_in_browser",
+      );
+      expect(openCall).toBeDefined();
+      expect(openCall![1]).toEqual({
+        provider: "youtube",
+        query: "About You The 1975",
+      });
+    });
   });
 });

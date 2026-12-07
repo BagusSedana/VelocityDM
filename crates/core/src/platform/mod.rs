@@ -303,6 +303,129 @@ pub async fn install_ffmpeg_binary(app_data_dir: &Path) -> Result<PathBuf, CoreE
     Ok(final_path)
 }
 
+/// Normalizes regional Spotify links like `/intl-id/track/<id>` to canonical `https://open.spotify.com/track/<id>`.
+pub fn canonicalize_spotify_url(raw_url: &str) -> Result<String, CoreError> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|_| CoreError::InvalidUrl("Invalid Spotify URL".to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::InvalidUrl("Invalid Spotify URL scheme".to_string()));
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if host != "open.spotify.com" && host != "spotify.com" {
+        return Err(CoreError::InvalidUrl("URL is not a Spotify link".to_string()));
+    }
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    let trimmed = if segments
+        .first()
+        .map(|s| s.to_ascii_lowercase().starts_with("intl-"))
+        .unwrap_or(false)
+    {
+        &segments[1..]
+    } else {
+        &segments[..]
+    };
+    if trimmed.len() < 2 {
+        return Err(CoreError::InvalidUrl("Unrecognized Spotify item path".to_string()));
+    }
+    let kind = trimmed[0].to_ascii_lowercase();
+    if !matches!(kind.as_str(), "track" | "album" | "episode" | "playlist") {
+        return Err(CoreError::InvalidUrl("Unsupported Spotify path".to_string()));
+    }
+    let id = trimmed[1];
+    if !id.chars().all(|c| c.is_ascii_alphanumeric()) || id.is_empty() {
+        return Err(CoreError::InvalidUrl("Invalid Spotify item ID".to_string()));
+    }
+    Ok(format!("https://open.spotify.com/{kind}/{id}"))
+}
+
+fn decode_basic_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+/// Looks up the public title & artist of a Spotify link via Spotify's public oEmbed/preview metadata
+/// so the user can open a browser search on YouTube or SoundCloud (does NOT access DRM streams).
+pub async fn lookup_spotify_public_query(raw_url: &str) -> Result<String, CoreError> {
+    let canonical = canonicalize_spotify_url(raw_url)?;
+    let client = reqwest::Client::builder()
+        .user_agent("VelocityDM/0.2")
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| CoreError::Other(e.to_string()))?;
+
+    let oembed_url = Url::parse_with_params(
+        "https://open.spotify.com/oembed",
+        &[("url", canonical.as_str())],
+    )
+    .map_err(|e| CoreError::Other(e.to_string()))?;
+
+    let oembed_resp = client
+        .get(oembed_url)
+        .send()
+        .await
+        .map_err(|e| CoreError::Other(format!("Failed to read Spotify preview: {e}")))?;
+    if !oembed_resp.status().is_success() {
+        return Err(CoreError::Other(format!(
+            "Spotify preview unavailable (HTTP {})",
+            oembed_resp.status().as_u16()
+        )));
+    }
+    let oembed_body = oembed_resp
+        .text()
+        .await
+        .map_err(|e| CoreError::Other(e.to_string()))?;
+    let oembed_json: serde_json::Value = serde_json::from_str(&oembed_body)
+        .map_err(|e| CoreError::Other(e.to_string()))?;
+    let title = oembed_json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::Other("Spotify preview did not contain a title".to_string()))?
+        .to_string();
+
+    // Best-effort public og:description lookup to include artist name for more accurate search
+    let mut artist: Option<String> = None;
+    if let Ok(page_resp) = client.get(&canonical).send().await {
+        if page_resp.status().is_success() {
+            if let Ok(html) = page_resp.text().await {
+                if let Some(pos) = html.find("property=\"og:description\"") {
+                    let tail = &html[pos..html.len().min(pos + 600)];
+                    if let Some(c_pos) = tail.find("content=\"") {
+                        let rest = &tail[c_pos + "content=\"".len()..];
+                        if let Some(end) = rest.find('"') {
+                            let desc = decode_basic_html_entities(&rest[..end]);
+                            if let Some(first) = desc.split('·').next() {
+                                let candidate = first.trim();
+                                if !candidate.is_empty()
+                                    && candidate.len() <= 80
+                                    && !title
+                                        .to_ascii_lowercase()
+                                        .contains(&candidate.to_ascii_lowercase())
+                                {
+                                    artist = Some(candidate.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(match artist {
+        Some(a) => format!("{title} {a}"),
+        None => title,
+    })
+}
+
 /// Executes OS power actions (Sleep/Hibernate/Shutdown). `ExitApp` is handled by desktop host.
 pub fn execute_os_power_action(action: PostQueueAction) -> std::io::Result<()> {
     #[cfg(windows)]
