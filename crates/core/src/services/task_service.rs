@@ -5,6 +5,7 @@ use crate::models::{
     AddTaskOptions, AppSettings, Category, ChecksumAlgorithm, MediaFormat, RemoteFile,
     SecurityReport, SecurityStatus, Task, TaskId, TaskStatus,
 };
+use crate::packs::ytdlp_pack::derive_provisional_media_filename;
 use crate::packs::{DownloadRequest, ProgressReport};
 use crate::platform::rewrite_mirror_url;
 use crate::security::scan_downloaded_file;
@@ -113,22 +114,45 @@ impl TaskService {
                 CoreError::InvalidUrl(format!("unsupported URL scheme: {}", opts.url))
             })?;
 
-        let probed = match opts.probed {
-            Some(p) => Some(p),
-            None => pack.probe(&effective_url, &opts.headers).await.ok(),
-        };
-
         let media_format = if pack.id() == "ytdlp" {
             opts.media_format.unwrap_or(MediaFormat::Auto)
         } else {
             MediaFormat::Auto
         };
+        let has_explicit_filename = opts
+            .filename
+            .as_ref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        // Keep `add_task` instant:
+        // - For `ytdlp`, never spawn a synchronous `yt-dlp --dump-single-json` during `add_task`
+        //   (which blocked the UI for 5-30s and ran yt-dlp twice); metadata/title is resolved asynchronously during download.
+        // - For HTTP/GDrive/HLS without pre-probed info, cap initial header probe at 2.5s so slow servers never freeze the Add button.
+        let probed = match opts.probed {
+            Some(p) => Some(p),
+            None if pack.id() == "ytdlp" => None,
+            None => tokio::time::timeout(
+                Duration::from_millis(2500),
+                pack.probe(&effective_url, &opts.headers),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok()),
+        };
+
         let raw_name = opts
             .filename
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| probed.as_ref().map(|p| p.filename.clone()))
-            .unwrap_or_else(|| crate::transport::extract_filename(None, &opts.url));
+            .unwrap_or_else(|| {
+                if pack.id() == "ytdlp" && !has_explicit_filename {
+                    derive_provisional_media_filename(&effective_url, media_format)
+                } else {
+                    crate::transport::extract_filename(None, &opts.url)
+                }
+            });
         let formatted_name = if pack.id() == "ytdlp" {
             adjust_filename_for_media_format(&raw_name, media_format)
         } else {

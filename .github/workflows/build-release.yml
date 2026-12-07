@@ -2,7 +2,6 @@ name: Build & Release VelocityDM (Windows + macOS Apple Silicon M3 Pro)
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -12,44 +11,8 @@ permissions:
   contents: write
 
 jobs:
-  test-suite:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: swatinem/rust-cache@v2
-
-      - name: Install dependencies (desktop + extension)
-        run: |
-          npm ci
-          npm --prefix extension ci
-
-      - name: Run frontend & extension unit tests
-        run: |
-          npm test
-          npm --prefix extension test
-          npm run build
-          npm --prefix extension run build
-
-      - name: Run Rust workspace tests
-        run: cargo test --workspace
-
-  build-desktop:
-    name: Build (${{ matrix.label }})
-    needs: test-suite
-    if: github.event_name != 'pull_request'
+  test-and-build:
+    name: Test & Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -77,14 +40,21 @@ jobs:
 
       - uses: swatinem/rust-cache@v2
 
-      - name: Install dependencies
+      - name: Install dependencies (desktop + extension)
         run: |
           npm ci
           npm --prefix extension ci
+
+      - name: Run frontend, extension, and Rust workspace tests
+        run: |
+          npm test
+          npm --prefix extension test
+          npm run build
           npm --prefix extension run build
+          cargo test --workspace
 
       - name: Build macOS Apple Silicon .app + ad-hoc sign + .dmg
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.event_name != 'pull_request'
         shell: bash
         run: |
           VER=$(node -p "require('./package.json').version")
@@ -99,7 +69,7 @@ jobs:
           hdiutil create -volname "VelocityDM" -srcfolder dmg-stage -ov -format UDZO "dist-artifacts/VelocityDM-${VER}-macOS-AppleSilicon.dmg"
 
       - name: Build Windows x64 standalone .exe + NSIS/MSI installers
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $VER = (Get-Content package.json -Raw | ConvertFrom-Json).version
@@ -110,6 +80,7 @@ jobs:
           Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | Copy-Item -Destination dist-artifacts
 
       - name: Upload desktop build artifacts
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
@@ -117,7 +88,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload MV3 browser extension artifact
-        if: runner.os == 'macOS'
+        if: runner.os == 'Windows' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: VelocityDM-Browser-Extension-MV3
@@ -125,7 +96,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-desktop
+    needs: test-and-build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

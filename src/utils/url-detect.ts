@@ -58,10 +58,13 @@ export function detectUrlSource(raw: string): DetectedSource | null {
   }
   if (MEDIA_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) {
     if (host.includes("youtu")) return { label: "YouTube", kind: "media" };
+    if (host.includes("instagram")) return { label: "Instagram", kind: "media" };
     if (host.includes("soundcloud")) return { label: "SoundCloud", kind: "media" };
     if (host.includes("bilibili") || host === "b23.tv") return { label: "Bilibili", kind: "media" };
     if (host.includes("tiktok")) return { label: "TikTok", kind: "media" };
     if (host.includes("vimeo")) return { label: "Vimeo", kind: "media" };
+    if (host.includes("facebook") || host === "fb.watch") return { label: "Facebook", kind: "media" };
+    if (host === "x.com" || host.endsWith(".x.com") || host.includes("twitter")) return { label: "X / Twitter", kind: "media" };
     return { label: "Media site", kind: "media" };
   }
   return { label: "Direct link", kind: "direct" };

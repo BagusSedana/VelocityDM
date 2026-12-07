@@ -13,7 +13,8 @@ use velocity_core::packs::http_pack::{
     extract_html_embedded_media_url, looks_like_html_gate_page,
 };
 use velocity_core::packs::ytdlp_pack::{
-    escape_ytdlp_output_template, sanitize_media_title, YtDlpPack,
+    derive_provisional_media_filename, escape_ytdlp_output_template,
+    parse_instagram_graphql_dump, sanitize_media_title, YtDlpPack,
 };
 use velocity_core::packs::DownloadPack;
 use velocity_core::security::{
@@ -389,4 +390,255 @@ async fn test_engine_rejects_spotify_drm_honestly_and_auto_scans_completed_downl
     .expect("completed task must automatically receive Clean security_report");
 
     assert!(scanned.security_report.unwrap().sha256.is_some());
+}
+
+#[test]
+fn test_instagram_graphql_parser_and_instant_provisional_filenames() {
+    assert_eq!(
+        derive_provisional_media_filename("https://www.instagram.com/p/DgMi_0OPHBj/", MediaFormat::Auto),
+        "instagram_DgMi_0OPHBj.mp4"
+    );
+    assert_eq!(
+        derive_provisional_media_filename("https://youtu.be/pyf8cbqyfPs?si=abc", MediaFormat::AudioMp3),
+        "youtube_pyf8cbqyfPs.mp3"
+    );
+
+    // 1. Single photo feed post (XIGPolarisImageMedia)
+    let single_photo_json: serde_json::Value = serde_json::json!({
+        "data": {
+            "xig_polaris_media": {
+                "__typename": "XIGPolarisImageMedia",
+                "code": "DgPOX5TPEVE",
+                "if_not_gated_logged_out": {
+                    "code": "DgPOX5TPEVE",
+                    "user": { "username": "blackowl.scbd" },
+                    "image_versions2": {
+                        "candidates": [
+                            { "url": "https://instagram.example.cdn/full_res_1088.jpg" },
+                            { "url": "https://instagram.example.cdn/thumb_320.jpg" }
+                        ]
+                    }
+                }
+            }
+        }
+    });
+    let photo_post = parse_instagram_graphql_dump(&single_photo_json).expect("must parse IG photo feed");
+    assert_eq!(photo_post.username, "blackowl.scbd");
+    assert_eq!(photo_post.code, "DgPOX5TPEVE");
+    assert_eq!(photo_post.items.len(), 1);
+    assert!(!photo_post.items[0].is_video);
+    assert_eq!(photo_post.items[0].ext, "jpg");
+    assert_eq!(photo_post.items[0].url, "https://instagram.example.cdn/full_res_1088.jpg");
+
+    // 2. Multi-slide mixed video + photo carousel feed post
+    let carousel_json: serde_json::Value = serde_json::json!({
+        "data": {
+            "xig_polaris_media": {
+                "__typename": "XIGPolarisCarouselMedia",
+                "if_not_gated_logged_out": {
+                    "code": "Dgm5ZQjkwRl",
+                    "user": { "username": "blackowl.jkt" },
+                    "carousel_media": [
+                        {
+                            "video_versions": [{ "url": "https://instagram.example.cdn/slide1.mp4" }],
+                            "image_versions2": { "candidates": [{ "url": "https://instagram.example.cdn/cover1.jpg" }] }
+                        },
+                        {
+                            "image_versions2": { "candidates": [{ "url": "https://instagram.example.cdn/slide2.jpg" }] }
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let carousel_post = parse_instagram_graphql_dump(&carousel_json).expect("must parse IG carousel");
+    assert_eq!(carousel_post.items.len(), 2);
+    assert!(carousel_post.items[0].is_video);
+    assert_eq!(carousel_post.items[0].ext, "mp4");
+    assert!(!carousel_post.items[1].is_video);
+    assert_eq!(carousel_post.items[1].ext, "jpg");
+}
+
+#[tokio::test]
+#[ignore = "Live network verification against real Instagram video, photo feed, and carousel posts"]
+async fn live_instagram_video_and_feed_e2e_verification() {
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+
+    // Copy installed yt-dlp.exe & ffmpeg.exe into isolated test data_dir/bin if present in AppData
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let src_bin = std::path::PathBuf::from(appdata)
+            .join("com.velocitydm.desktop")
+            .join("bin");
+        let dst_bin = data_dir.path().join("bin");
+        std::fs::create_dir_all(&dst_bin).unwrap();
+        for name in ["yt-dlp.exe", "ffmpeg.exe", "yt-dlp", "ffmpeg"] {
+            let s = src_bin.join(name);
+            if s.is_file() {
+                let _ = std::fs::copy(&s, dst_bin.join(name));
+            }
+        }
+    }
+
+    let engine = Engine::open(data_dir.path().to_path_buf()).unwrap();
+    let mut rx = engine.subscribe();
+
+    // 1. Test Instagram Video Post (https://www.instagram.com/p/DgMi_0OPHBj/) + instant add_task (< 100ms!)
+    let t0 = std::time::Instant::now();
+    let vid_task = engine
+        .add_task(AddTaskOptions {
+            url: "https://www.instagram.com/p/DgMi_0OPHBj/".to_string(),
+            referer_url: None,
+            filename: None,
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: None,
+            media_format: Some(MediaFormat::Auto),
+            connections: Some(8),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: true,
+            probed: None,
+        })
+        .await
+        .unwrap();
+    let add_vid_ms = t0.elapsed().as_millis();
+    println!("IG VIDEO add_task latency: {add_vid_ms} ms (provisional: {})", vid_task.filename);
+    assert!(add_vid_ms < 200, "add_task must be instant (<200ms), took {add_vid_ms}ms");
+
+    let vid_done = timeout(Duration::from_secs(90), async {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::TaskUpdated { task: t }) if t.id == vid_task.id => {
+                    if let Some(ref rep) = t.security_report {
+                        if rep.status == SecurityStatus::Clean {
+                            return t;
+                        }
+                    }
+                }
+                Ok(EngineEvent::TaskFailed { task: t, error }) if t.id == vid_task.id => {
+                    panic!("IG video download failed: {error}");
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("event bus closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("IG video download + Security Shield must complete");
+
+    let vid_bytes = std::fs::read(vid_done.target_path()).unwrap();
+    println!(
+        "IG VIDEO completed: {} ({} bytes, magic={:?})",
+        vid_done.filename,
+        vid_bytes.len(),
+        detect_magic_bytes(&vid_bytes[..vid_bytes.len().min(64)])
+    );
+    assert!(vid_bytes.len() > 100_000);
+    assert_eq!(detect_magic_bytes(&vid_bytes[..64]), MagicKind::Mp4Media);
+
+    // 2. Test Instagram Single Photo Feed Post (https://www.instagram.com/p/DgPOX5TPEVE/)
+    let t1 = std::time::Instant::now();
+    let feed_task = engine
+        .add_task(AddTaskOptions {
+            url: "https://www.instagram.com/p/DgPOX5TPEVE/".to_string(),
+            referer_url: None,
+            filename: None,
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: None,
+            media_format: Some(MediaFormat::Auto),
+            connections: Some(8),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: true,
+            probed: None,
+        })
+        .await
+        .unwrap();
+    let add_feed_ms = t1.elapsed().as_millis();
+    println!("IG PHOTO FEED add_task latency: {add_feed_ms} ms (provisional: {})", feed_task.filename);
+    assert!(add_feed_ms < 200, "add_task must be instant (<200ms), took {add_feed_ms}ms");
+
+    let feed_done = timeout(Duration::from_secs(90), async {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::TaskUpdated { task: t }) if t.id == feed_task.id => {
+                    if let Some(ref rep) = t.security_report {
+                        if rep.status == SecurityStatus::Clean {
+                            return t;
+                        }
+                    }
+                }
+                Ok(EngineEvent::TaskFailed { task: t, error }) if t.id == feed_task.id => {
+                    panic!("IG photo feed download failed: {error}");
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("event bus closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("IG photo feed download + Security Shield must complete");
+
+    let img_bytes = std::fs::read(feed_done.target_path()).unwrap();
+    println!(
+        "IG PHOTO FEED completed: {} ({} bytes, magic={:?})",
+        feed_done.filename,
+        img_bytes.len(),
+        detect_magic_bytes(&img_bytes[..img_bytes.len().min(64)])
+    );
+    assert!(feed_done.filename.ends_with(".jpg"));
+    assert!(img_bytes.len() > 20_000);
+    assert_eq!(detect_magic_bytes(&img_bytes[..64]), MagicKind::JpegImage);
+
+    // 3. Test Instagram Multi-Slide Carousel Feed Post (https://www.instagram.com/p/Dgm5ZQjkwRl/)
+    let car_task = engine
+        .add_task(AddTaskOptions {
+            url: "https://www.instagram.com/p/Dgm5ZQjkwRl/".to_string(),
+            referer_url: None,
+            filename: None,
+            output_folder: Some(out_dir.path().to_path_buf()),
+            category_id: None,
+            queue_id: None,
+            media_format: Some(MediaFormat::Auto),
+            connections: Some(8),
+            speed_limit_bps: None,
+            headers: BTreeMap::new(),
+            description: String::new(),
+            conflict_policy: None,
+            start_immediately: true,
+            probed: None,
+        })
+        .await
+        .unwrap();
+
+    let car_done = timeout(Duration::from_secs(120), async {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::TaskCompleted { task: t }) if t.id == car_task.id => return t,
+                Ok(EngineEvent::TaskFailed { task: t, error }) if t.id == car_task.id => {
+                    panic!("IG carousel feed download failed: {error}");
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("event bus closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("IG carousel feed download must complete");
+
+    let saved_files: Vec<String> = std::fs::read_dir(out_dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_file() && e.metadata().map(|m| m.len() > 0).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    println!("IG CAROUSEL completed ({} total bytes). Files in folder: {:?}", car_done.downloaded_bytes, saved_files);
+    let carousel_slides = saved_files.iter().filter(|f| f.contains("Dgm5ZQjkwRl")).count();
+    assert!(carousel_slides >= 4, "expected all 4 carousel slides on disk, got {carousel_slides}: {saved_files:?}");
 }

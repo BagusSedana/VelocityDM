@@ -1,16 +1,24 @@
 use crate::error::CoreError;
-use crate::file_writer::sanitize_filename;
-use crate::models::{MediaFormat, RemoteFile};
+use crate::file_writer::{resolve_and_reserve_path, sanitize_filename};
+use crate::models::{ConflictPolicy, MediaFormat, RemoteFile};
 use crate::packs::{DownloadPack, DownloadRequest, DownloadResult, ProgressReport};
 use crate::platform::{find_binary, install_ffmpeg_binary, install_ytdlp_binary};
+use crate::speed_limiter::EmaSpeedMeter;
+use crate::transport::DEFAULT_USER_AGENT;
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 use url::Url;
+use uuid::Uuid;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -58,6 +66,456 @@ const MEDIA_SITE_HOSTS: &[&str] = &[
     "ted.com",
     "www.ted.com",
 ];
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Ephemeral localhost HTTP CONNECT proxy that forces `yt-dlp` (`curl_cffi` / `c-ares`)
+/// to resolve hostnames through the OS native DNS / DoH resolver (`GetAddrInfoW` / `getaddrinfo`)
+/// while preserving `curl_cffi`'s Chrome/Safari TLS fingerprint end-to-end.
+struct LocalConnectProxy {
+    port: u16,
+    accept_task: JoinHandle<()>,
+}
+
+impl Drop for LocalConnectProxy {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+fn is_forbidden_proxy_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, CoreError> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| CoreError::Http(format!("DNS lookup failed for {host}: {e}")))?
+        .filter(|sa| !is_forbidden_proxy_ip(&sa.ip()))
+        .collect();
+    if resolved.is_empty() {
+        return Err(CoreError::Http(format!(
+            "No public IP addresses resolved for {host}"
+        )));
+    }
+    Ok(resolved)
+}
+
+async fn handle_proxy_client(mut client: TcpStream) {
+    let mut header_buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(10), client.read(&mut tmp)).await;
+        let Ok(Ok(n)) = read_res else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        header_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if header_buf.len() > 8192 {
+            return;
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&header_buf[..header_end]);
+    let mut lines = head_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return;
+    };
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let (host, port) = match target.rsplit_once(':') {
+            Some((h, p)) => {
+                let Ok(port_num) = p.parse::<u16>() else {
+                    return;
+                };
+                (h.trim_matches(['[', ']']), port_num)
+            }
+            None => (target.trim_matches(['[', ']']), 443),
+        };
+        let Ok(addrs) = resolve_public_addrs(host, port).await else {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+            return;
+        };
+        let Ok(Ok(mut upstream)) =
+            tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(&addrs[..])).await
+        else {
+            let _ = client.write_all(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n").await;
+            return;
+        };
+        if client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if header_buf.len() > header_end
+            && upstream.write_all(&header_buf[header_end..]).await.is_err()
+        {
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    } else if let Ok(parsed) = Url::parse(target) {
+        if parsed.scheme() != "http" {
+            return;
+        }
+        let Some(host) = parsed.host_str() else {
+            return;
+        };
+        let port = parsed.port().unwrap_or(80);
+        let Ok(addrs) = resolve_public_addrs(host, port).await else {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+            return;
+        };
+        let Ok(Ok(mut upstream)) =
+            tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(&addrs[..])).await
+        else {
+            let _ = client.write_all(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n").await;
+            return;
+        };
+        let mut path_and_q = parsed.path().to_string();
+        if path_and_q.is_empty() {
+            path_and_q.push('/');
+        }
+        if let Some(q) = parsed.query() {
+            path_and_q.push('?');
+            path_and_q.push_str(q);
+        }
+        let mut forwarded = format!("{method} {path_and_q} HTTP/1.1\r\n");
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if line.to_ascii_lowercase().starts_with("proxy-") {
+                continue;
+            }
+            forwarded.push_str(line);
+            forwarded.push_str("\r\n");
+        }
+        forwarded.push_str("\r\n");
+        if upstream.write_all(forwarded.as_bytes()).await.is_err() {
+            return;
+        }
+        if header_buf.len() > header_end
+            && upstream.write_all(&header_buf[header_end..]).await.is_err()
+        {
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    }
+}
+
+impl LocalConnectProxy {
+    async fn start() -> Option<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_proxy_client(stream));
+            }
+        });
+        Some(Self { port, accept_task })
+    }
+
+    fn proxy_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+fn has_user_proxy_env() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| {
+        std::env::var_os(k)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    })
+}
+
+async fn maybe_start_local_dns_proxy(ytdlp_bin: &Path) -> Option<LocalConnectProxy> {
+    if !is_real_ytdlp_binary(ytdlp_bin) || has_user_proxy_env() {
+        return None;
+    }
+    LocalConnectProxy::start().await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstagramFeedItem {
+    pub url: String,
+    pub ext: &'static str,
+    pub is_video: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstagramFeedPost {
+    pub username: String,
+    pub code: String,
+    pub has_dash_video: bool,
+    pub items: Vec<InstagramFeedItem>,
+}
+
+fn extract_ig_node_item(node: &Value) -> Option<InstagramFeedItem> {
+    if let Some(vvs) = node.get("video_versions").and_then(|v| v.as_array()) {
+        if let Some(url) = vvs
+            .first()
+            .and_then(|v| v.get("url"))
+            .and_then(|u| u.as_str())
+            .filter(|s| s.starts_with("http"))
+        {
+            return Some(InstagramFeedItem {
+                url: url.to_string(),
+                ext: "mp4",
+                is_video: true,
+            });
+        }
+    }
+    if let Some(url) = node
+        .get("video_url")
+        .and_then(|u| u.as_str())
+        .filter(|s| s.starts_with("http"))
+    {
+        return Some(InstagramFeedItem {
+            url: url.to_string(),
+            ext: "mp4",
+            is_video: true,
+        });
+    }
+    if let Some(cands) = node
+        .pointer("/image_versions2/candidates")
+        .and_then(|v| v.as_array())
+    {
+        if let Some(url) = cands
+            .first()
+            .and_then(|c| c.get("url"))
+            .and_then(|u| u.as_str())
+            .filter(|s| s.starts_with("http"))
+        {
+            return Some(InstagramFeedItem {
+                url: url.to_string(),
+                ext: "jpg",
+                is_video: false,
+            });
+        }
+    }
+    if let Some(url) = node
+        .get("display_uri")
+        .or_else(|| node.get("display_url"))
+        .and_then(|u| u.as_str())
+        .filter(|s| s.starts_with("http"))
+    {
+        return Some(InstagramFeedItem {
+            url: url.to_string(),
+            ext: "jpg",
+            is_video: false,
+        });
+    }
+    None
+}
+
+/// Parses Instagram's `xig_polaris_media` (or `shortcode_media`) GraphQL JSON dump into
+/// video, single-photo feed, or multi-slide carousel items.
+pub fn parse_instagram_graphql_dump(json: &Value) -> Option<InstagramFeedPost> {
+    let media = json
+        .pointer("/data/xig_polaris_media")
+        .or_else(|| json.pointer("/graphql/shortcode_media"))
+        .or_else(|| json.pointer("/data/xdt_shortcode_media"))
+        .or_else(|| json.pointer("/items/0"))?;
+
+    let inner = media
+        .get("if_not_gated_logged_out")
+        .filter(|v| v.is_object())
+        .unwrap_or(media);
+
+    let code = inner
+        .get("code")
+        .or_else(|| inner.get("shortcode"))
+        .or_else(|| media.get("code"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("post")
+        .to_string();
+
+    let username = inner
+        .pointer("/user/username")
+        .or_else(|| inner.pointer("/owner/username"))
+        .or_else(|| media.pointer("/user/username"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("instagram")
+        .to_string();
+
+    let has_dash_video = inner
+        .get("video_dash_manifest")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+
+    let mut items = Vec::new();
+    if let Some(carousel) = inner.get("carousel_media").and_then(|v| v.as_array()) {
+        for slide in carousel {
+            if let Some(item) = extract_ig_node_item(slide) {
+                items.push(item);
+            }
+        }
+    } else if let Some(edges) = inner
+        .pointer("/edge_sidecar_to_children/edges")
+        .and_then(|v| v.as_array())
+    {
+        for edge in edges {
+            if let Some(node) = edge.get("node") {
+                if let Some(item) = extract_ig_node_item(node) {
+                    items.push(item);
+                }
+            }
+        }
+    } else if let Some(single) = extract_ig_node_item(inner) {
+        items.push(single);
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+
+    Some(InstagramFeedPost {
+        username,
+        code,
+        has_dash_video,
+        items,
+    })
+}
+
+pub fn is_instagram_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "instagram.com" || lower.ends_with(".instagram.com")
+}
+
+pub fn derive_provisional_media_stem(raw_url: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return "media_download".to_string();
+    };
+    let host = parsed.host_str().unwrap_or("media").to_ascii_lowercase();
+    let label = if host.contains("youtu") {
+        "youtube"
+    } else if host.contains("instagram") {
+        "instagram"
+    } else if host.contains("tiktok") {
+        "tiktok"
+    } else if host.contains("soundcloud") {
+        "soundcloud"
+    } else if host.contains("bilibili") || host == "b23.tv" {
+        "bilibili"
+    } else if host.contains("vimeo") {
+        "vimeo"
+    } else if host.contains("twitter") || host == "x.com" || host.ends_with(".x.com") {
+        "x"
+    } else if host.contains("facebook") || host == "fb.watch" {
+        "facebook"
+    } else if host.contains("reddit") || host == "v.redd.it" {
+        "reddit"
+    } else {
+        "media"
+    };
+
+    let raw_slug = parsed
+        .query_pairs()
+        .find(|(k, v)| (k == "v" || k == "id") && !v.trim().is_empty())
+        .map(|(_, v)| v.into_owned())
+        .or_else(|| {
+            parsed
+                .path_segments()
+                .and_then(|segs| segs.rev().find(|s| !s.trim().is_empty()).map(str::to_string))
+        })
+        .unwrap_or_else(|| "item".to_string());
+
+    let clean_slug: String = raw_slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    let slug = if clean_slug.is_empty() {
+        "item"
+    } else {
+        clean_slug.as_str()
+    };
+    format!("{label}_{slug}")
+}
+
+pub fn derive_provisional_media_filename(raw_url: &str, fmt: MediaFormat) -> String {
+    let stem = derive_provisional_media_stem(raw_url);
+    let ext = match fmt {
+        MediaFormat::AudioMp3 => "mp3",
+        MediaFormat::AudioM4a => "m4a",
+        MediaFormat::Auto
+        | MediaFormat::VideoBest
+        | MediaFormat::Video1080p
+        | MediaFormat::Video720p => "mp4",
+    };
+    format!("{stem}.{ext}")
+}
+
+fn strip_auto_rename_counter(stem: &str) -> &str {
+    if let Some(open) = stem.rfind(" (") {
+        if stem.ends_with(')') {
+            let digits = &stem[open + 2..stem.len() - 1];
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return &stem[..open];
+            }
+        }
+    }
+    stem
+}
+
+fn is_provisional_media_filename(target_path: &Path, raw_url: &str) -> bool {
+    let Some(stem) = target_path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let normalized = strip_auto_rename_counter(stem);
+    normalized.eq_ignore_ascii_case(&derive_provisional_media_stem(raw_url))
+}
 
 pub struct YtDlpPack {
     app_data_dir: Option<PathBuf>,
@@ -144,6 +602,228 @@ impl YtDlpPack {
             cmd.args(["--js-runtimes", &format!("node:{}", node.display())]);
         }
     }
+
+    async fn extract_instagram_feed_post(
+        &self,
+        ytdlp_bin: &Path,
+        proxy_url: Option<&str>,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<InstagramFeedPost>, CoreError> {
+        let scratch_dir = std::env::temp_dir().join(format!("vdm_ig_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&scratch_dir)?;
+        let _guard = TempDirGuard(scratch_dir.clone());
+
+        let mut cmd = Command::new(ytdlp_bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.current_dir(&scratch_dir);
+        cmd.args(["--write-pages", "--simulate", "--no-warnings"]);
+        if let Some(p) = proxy_url {
+            cmd.args(["--proxy", p]);
+        }
+        append_safe_headers(&mut cmd, headers);
+        cmd.arg("--")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn()?;
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(CoreError::Cancelled);
+                }
+                let _ = child.wait().await;
+            }
+            _ = child.wait() => {}
+        }
+
+        if let Ok(entries) = std::fs::read_dir(&scratch_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !fname.ends_with(".dump") {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(json) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(post) = parse_instagram_graphql_dump(&json) {
+                            return Ok(Some(post));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn download_instagram_feed_items(
+        &self,
+        req: &DownloadRequest,
+        post: &InstagramFeedPost,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<DownloadResult, CoreError> {
+        let parent_dir = req.target_path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent_dir)?;
+
+        // Remove 0-byte reserved placeholder so final `.jpg`/`.mp4` files have clean names
+        if let Ok(md) = std::fs::metadata(&req.target_path) {
+            if md.len() == 0 {
+                let _ = std::fs::remove_file(&req.target_path);
+            }
+        }
+
+        let is_prov = is_provisional_media_filename(&req.target_path, &req.url);
+        let base_stem = if is_prov {
+            format!("{}_{}", post.username, post.code)
+        } else {
+            req.target_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("instagram_post")
+                .to_string()
+        };
+
+        let client = reqwest::Client::builder()
+            .user_agent(DEFAULT_USER_AGENT)
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|e| CoreError::Http(e.to_string()))?;
+
+        let count = post.items.len();
+        let mut cumulative_bytes: u64 = 0;
+        let mut first_saved_path: Option<PathBuf> = None;
+        let mut meter = EmaSpeedMeter::new(0);
+        let mut last_emit = Instant::now();
+
+        for (idx, item) in post.items.iter().enumerate() {
+            if *cancel_rx.borrow() {
+                return Err(CoreError::Cancelled);
+            }
+
+            let desired_name = if count == 1 {
+                sanitize_media_title(&base_stem, item.ext)
+            } else {
+                sanitize_media_title(&format!("{base_stem}_{:02}", idx + 1), item.ext)
+            };
+            let dest_path =
+                resolve_and_reserve_path(parent_dir, &desired_name, ConflictPolicy::AutoRename)?;
+
+            let resp = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        let _ = std::fs::remove_file(&dest_path);
+                        return Err(CoreError::Cancelled);
+                    }
+                    return Err(CoreError::Cancelled);
+                }
+                res = client
+                    .get(&item.url)
+                    .header("Referer", "https://www.instagram.com/")
+                    .send() => res.map_err(|e| CoreError::Http(e.to_string()))?,
+            };
+
+            if !resp.status().is_success() {
+                let _ = std::fs::remove_file(&dest_path);
+                return Err(CoreError::Http(format!(
+                    "Instagram CDN returned HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+
+            let item_len = resp.content_length();
+            let est_total = if count == 1 { item_len } else { None };
+            let mut file = tokio::fs::File::create(&dest_path).await?;
+            let mut stream = resp.bytes_stream();
+
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            drop(file);
+                            let _ = std::fs::remove_file(&dest_path);
+                            return Err(CoreError::Cancelled);
+                        }
+                        continue;
+                    }
+                    c = stream.next() => c,
+                };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
+                let chunk = chunk_res.map_err(|e| CoreError::Http(e.to_string()))?;
+
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            drop(file);
+                            let _ = std::fs::remove_file(&dest_path);
+                            return Err(CoreError::Cancelled);
+                        }
+                    }
+                    _ = req.speed_limiter.acquire(chunk.len()) => {}
+                }
+
+                file.write_all(&chunk).await?;
+                cumulative_bytes += chunk.len() as u64;
+
+                if last_emit.elapsed() >= Duration::from_millis(150) {
+                    let (speed_bps, eta_seconds) = meter.sample(cumulative_bytes, est_total);
+                    (req.on_progress)(ProgressReport {
+                        downloaded_bytes: cumulative_bytes,
+                        total_size: est_total,
+                        speed_bps,
+                        eta_seconds,
+                        supports_range: false,
+                        segments: vec![],
+                    });
+                    last_emit = Instant::now();
+                }
+            }
+            file.flush().await?;
+            if first_saved_path.is_none() {
+                first_saved_path = Some(dest_path);
+            }
+        }
+
+        if cumulative_bytes == 0 {
+            return Err(CoreError::Other(
+                "Instagram feed post produced 0 bytes".to_string(),
+            ));
+        }
+
+        (req.on_progress)(ProgressReport {
+            downloaded_bytes: cumulative_bytes,
+            total_size: Some(cumulative_bytes),
+            speed_bps: 0,
+            eta_seconds: Some(0),
+            supports_range: false,
+            segments: vec![],
+        });
+
+        Ok(DownloadResult {
+            total_bytes: cumulative_bytes,
+            supports_range: false,
+            etag: None,
+            last_modified: None,
+            final_path: first_saved_path,
+        })
+    }
 }
 
 fn is_real_ytdlp_binary(path: &Path) -> bool {
@@ -204,9 +884,9 @@ impl DownloadPack for YtDlpPack {
             return false;
         };
         let lower_host = host.to_ascii_lowercase();
-        MEDIA_SITE_HOSTS.iter().any(|h| {
-            lower_host == *h || lower_host.ends_with(&format!(".{h}"))
-        })
+        MEDIA_SITE_HOSTS
+            .iter()
+            .any(|h| lower_host == *h || lower_host.ends_with(&format!(".{h}")))
     }
 
     async fn probe(
@@ -215,10 +895,16 @@ impl DownloadPack for YtDlpPack {
         headers: &BTreeMap<String, String>,
     ) -> Result<RemoteFile, CoreError> {
         let bin = self.resolve_ytdlp()?;
+        let proxy = maybe_start_local_dns_proxy(&bin).await;
+        let proxy_url = proxy.as_ref().map(|p| p.proxy_url());
+
         let mut cmd = Command::new(&bin);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
+        if let Some(ref p) = proxy_url {
+            cmd.args(["--proxy", p]);
+        }
         self.append_js_runtime_if_available(&mut cmd, &bin);
         append_safe_headers(&mut cmd, headers);
         cmd.arg("--")
@@ -230,6 +916,28 @@ impl DownloadPack for YtDlpPack {
         let out = cmd.output().await?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
+            if is_instagram_url(url) && err.contains("There is no video in this post") {
+                let (_tx, mut rx) = tokio::sync::watch::channel(false);
+                if let Ok(Some(post)) = self
+                    .extract_instagram_feed_post(&bin, proxy_url.as_deref(), url, headers, &mut rx)
+                    .await
+                {
+                    let first_ext = post.items.first().map(|i| i.ext).unwrap_or("jpg");
+                    return Ok(RemoteFile {
+                        url: url.to_string(),
+                        final_url: url.to_string(),
+                        filename: sanitize_media_title(
+                            &format!("{}_{}", post.username, post.code),
+                            first_ext,
+                        ),
+                        file_size: None,
+                        supports_range: false,
+                        etag: None,
+                        last_modified: None,
+                        content_type: Some("image/jpeg".to_string()),
+                    });
+                }
+            }
             return Err(CoreError::Other(format!("yt-dlp probe failed: {err}")));
         }
 
@@ -274,26 +982,71 @@ impl DownloadPack for YtDlpPack {
             ));
         }
 
+        let proxy = maybe_start_local_dns_proxy(&bin).await;
+        let proxy_url = proxy.as_ref().map(|p| p.proxy_url());
+        let has_ffmpeg = ffmpeg_bin.is_some();
+
+        // Instagram unified handler: supports Reels/Videos, Single Photo Feeds, and Multi-Slide Carousels
+        let mut ig_fallback_post: Option<InstagramFeedPost> = None;
+        if is_instagram_url(&req.url)
+            && is_real_ytdlp_binary(&bin)
+            && !matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a)
+        {
+            if let Ok(Some(post)) = self
+                .extract_instagram_feed_post(
+                    &bin,
+                    proxy_url.as_deref(),
+                    &req.url,
+                    &req.headers,
+                    &mut cancel_rx,
+                )
+                .await
+            {
+                let prefer_dash_1080p = post.items.len() == 1
+                    && post.items[0].is_video
+                    && post.has_dash_video
+                    && has_ffmpeg
+                    && matches!(req.media_format, MediaFormat::VideoBest | MediaFormat::Video1080p);
+
+                if !prefer_dash_1080p {
+                    return self
+                        .download_instagram_feed_items(&req, &post, &mut cancel_rx)
+                        .await;
+                }
+                ig_fallback_post = Some(post);
+            }
+        }
+
         let mut cmd = Command::new(&bin);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         cmd.args([
             "--newline",
-            "--no-playlist",
             "--no-simulate",
             "--progress",
             "--progress-delta",
             "0.25",
             "--force-overwrites",
             "--print",
+            "before_dl:VDM_TITLE:%(title)s",
+            "--print",
             "after_move:VDM_FINAL:%(filepath)s",
             "--progress-template",
             "download:VDM_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s",
         ]);
+
+        if is_instagram_url(&req.url) {
+            cmd.args(["--playlist-items", "1"]);
+        } else {
+            cmd.arg("--no-playlist");
+        }
+
+        if let Some(ref p) = proxy_url {
+            cmd.args(["--proxy", p]);
+        }
         self.append_js_runtime_if_available(&mut cmd, &bin);
 
-        let has_ffmpeg = ffmpeg_bin.is_some();
         if let Some(ffmpeg) = ffmpeg_bin {
             if let Some(dir) = ffmpeg.parent() {
                 cmd.arg("--ffmpeg-location").arg(dir);
@@ -322,7 +1075,6 @@ impl DownloadPack for YtDlpPack {
                         "--embed-metadata",
                     ]);
                 } else {
-                    // Direct M4A stream fallback when ffmpeg is unavailable offline
                     cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio"]);
                 }
             }
@@ -373,7 +1125,6 @@ impl DownloadPack for YtDlpPack {
                         cmd.args(["--merge-output-format", "mp4"]);
                     }
                 } else if is_real_ytdlp_binary(&bin) {
-                    // Without ffmpeg, never request split video+audio streams that cannot merge
                     cmd.args(["-f", "best[ext=mp4]/best"]);
                 }
             }
@@ -395,7 +1146,6 @@ impl DownloadPack for YtDlpPack {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        // Remove any 0-byte reserved placeholder before spawning yt-dlp so post-processors never clash with an empty target file
         if let Ok(md) = std::fs::metadata(&req.target_path) {
             if md.len() == 0 {
                 let _ = std::fs::remove_file(&req.target_path);
@@ -427,6 +1177,7 @@ impl DownloadPack for YtDlpPack {
         let mut reader = BufReader::new(stdout);
         let mut line_buf = Vec::new();
         let mut reported_final_path: Option<PathBuf> = None;
+        let mut captured_title: Option<String> = None;
 
         loop {
             line_buf.clear();
@@ -448,6 +1199,14 @@ impl DownloadPack for YtDlpPack {
             let line = String::from_utf8_lossy(&line_buf);
             let trimmed = line.trim();
 
+            if let Some(t_str) = trimmed.strip_prefix("VDM_TITLE:") {
+                let t = t_str.trim();
+                if !t.is_empty() && !t.eq_ignore_ascii_case("NA") {
+                    captured_title = Some(t.to_string());
+                }
+                continue;
+            }
+
             if let Some(path_str) = trimmed.strip_prefix("VDM_FINAL:") {
                 let p = path_str.trim();
                 if !p.is_empty() {
@@ -459,7 +1218,6 @@ impl DownloadPack for YtDlpPack {
             if let Some(report) = parse_structured_progress(trimmed) {
                 (req.on_progress)(report);
             } else if parse_ytdlp_percent(trimmed).is_some() {
-                // Unknown byte size in fallback percentage output: never fabricate fake byte counts
                 (req.on_progress)(ProgressReport {
                     downloaded_bytes: 0,
                     total_size: None,
@@ -486,6 +1244,33 @@ impl DownloadPack for YtDlpPack {
         let stderr_text = stderr_handle.await.unwrap_or_default();
 
         if !status.success() {
+            if let Some(ref post) = ig_fallback_post {
+                return self
+                    .download_instagram_feed_items(&req, post, &mut cancel_rx)
+                    .await;
+            }
+            if is_instagram_url(&req.url) && stderr_text.contains("There is no video in this post") {
+                if matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a) {
+                    return Err(CoreError::Other(
+                        "This Instagram feed post contains only photos (no audio track to convert to MP3/M4A). Select Auto or MP4 to download the feed photos."
+                            .to_string(),
+                    ));
+                }
+                if let Ok(Some(post)) = self
+                    .extract_instagram_feed_post(
+                        &bin,
+                        proxy_url.as_deref(),
+                        &req.url,
+                        &req.headers,
+                        &mut cancel_rx,
+                    )
+                    .await
+                {
+                    return self
+                        .download_instagram_feed_items(&req, &post, &mut cancel_rx)
+                        .await;
+                }
+            }
             let detail = if stderr_text.trim().is_empty() {
                 format!("yt-dlp exited with status {status}")
             } else {
@@ -494,8 +1279,7 @@ impl DownloadPack for YtDlpPack {
             return Err(CoreError::Other(detail));
         }
 
-        // Resolve the actual produced media file (handles container merges like .mp4 -> .mkv/.webm)
-        let actual_path = reported_final_path
+        let mut actual_path = reported_final_path
             .filter(|p| p.is_file() && std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 0)
             .unwrap_or_else(|| req.target_path.clone());
 
@@ -515,13 +1299,46 @@ impl DownloadPack for YtDlpPack {
             return Err(CoreError::Other(detail));
         }
 
-        // Remove the unused 0-byte placeholder if yt-dlp wrote a merged file under another extension
-        let resolved_final_path = if actual_path != req.target_path {
+        // Remove unused 0-byte placeholder if yt-dlp wrote a merged file under another extension
+        if actual_path != req.target_path {
             if let Ok(md) = std::fs::metadata(&req.target_path) {
                 if md.len() == 0 {
                     let _ = std::fs::remove_file(&req.target_path);
                 }
             }
+        }
+
+        // If `add_task` used a provisional instant filename (`youtube_xyz.mp4`), rename to the real media title cleanly
+        if is_provisional_media_filename(&req.target_path, &req.url) {
+            if let Some(ref title) = captured_title {
+                let ext = actual_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("mp4");
+                let pretty_name = sanitize_media_title(title, ext);
+                if let Some(parent) = actual_path.parent() {
+                    if !actual_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n == pretty_name)
+                        .unwrap_or(false)
+                    {
+                        if let Ok(reserved) = resolve_and_reserve_path(
+                            parent,
+                            &pretty_name,
+                            ConflictPolicy::AutoRename,
+                        ) {
+                            let _ = std::fs::remove_file(&reserved);
+                            if std::fs::rename(&actual_path, &reserved).is_ok() {
+                                actual_path = reserved;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let resolved_final_path = if actual_path != req.target_path {
             Some(actual_path)
         } else {
             None
@@ -548,10 +1365,17 @@ impl DownloadPack for YtDlpPack {
 
 fn parse_opt_u64(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NA") || trimmed.eq_ignore_ascii_case("None") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NA")
+        || trimmed.eq_ignore_ascii_case("None")
+    {
         return None;
     }
-    trimmed.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64)
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v as u64)
 }
 
 fn parse_structured_progress(line: &str) -> Option<ProgressReport> {
