@@ -15,7 +15,7 @@ use crate::storage::StateStore;
 use chrono::Utc;
 use md5::Md5;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
@@ -40,6 +40,7 @@ pub struct TaskService {
     global_limiter: Arc<TokenBucketLimiter>,
     tasks: Mutex<HashMap<TaskId, Task>>,
     running: Mutex<HashMap<TaskId, RunningHandle>>,
+    scanning: Mutex<HashSet<TaskId>>,
 }
 
 impl TaskService {
@@ -58,6 +59,13 @@ impl TaskService {
                 task.eta_seconds = None;
                 let _ = store.update_task(&task);
             }
+            if let Some(ref mut rep) = task.security_report {
+                if rep.status == SecurityStatus::Scanning {
+                    rep.status = SecurityStatus::Pending;
+                    rep.summary = "Interrupted scan — click Rescan to inspect".to_string();
+                    let _ = store.update_task(&task);
+                }
+            }
             if task.status != TaskStatus::Completed {
                 let meta_path = meta_path_for(&task.target_path());
                 if let Ok(meta) = ResumeMeta::load(&meta_path) {
@@ -75,6 +83,7 @@ impl TaskService {
             global_limiter,
             tasks: Mutex::new(map),
             running: Mutex::new(HashMap::new()),
+            scanning: Mutex::new(HashSet::new()),
         }))
     }
 
@@ -109,14 +118,22 @@ impl TaskService {
             None => pack.probe(&effective_url, &opts.headers).await.ok(),
         };
 
-        let media_format = opts.media_format.unwrap_or(MediaFormat::Auto);
+        let media_format = if pack.id() == "ytdlp" {
+            opts.media_format.unwrap_or(MediaFormat::Auto)
+        } else {
+            MediaFormat::Auto
+        };
         let raw_name = opts
             .filename
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| probed.as_ref().map(|p| p.filename.clone()))
             .unwrap_or_else(|| crate::transport::extract_filename(None, &opts.url));
-        let formatted_name = adjust_filename_for_media_format(&raw_name, media_format);
+        let formatted_name = if pack.id() == "ytdlp" {
+            adjust_filename_for_media_format(&raw_name, media_format)
+        } else {
+            raw_name
+        };
         let safe_name = sanitize_filename(&formatted_name);
 
         let category: Category = match opts.category_id.as_deref() {
@@ -680,7 +697,17 @@ impl TaskService {
         ResumeMeta::remove_if_exists(&meta);
 
         if delete_files {
-            let _ = std::fs::remove_file(&target);
+            // Brief retry handles transient Windows Defender file locks during Delete Threat
+            for attempt in 0..4 {
+                match std::fs::remove_file(&target) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) if attempt < 3 => {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    Err(_) => break,
+                }
+            }
         } else if removed.status != TaskStatus::Completed {
             if let Ok(md) = std::fs::metadata(&target) {
                 if md.len() == 0 {
@@ -827,6 +854,21 @@ impl TaskService {
     }
 
     pub async fn rescan_task_security(&self, id: &str) -> Result<SecurityReport, CoreError> {
+        {
+            let mut scanning = self.scanning.lock().expect("scanning lock poisoned");
+            if !scanning.insert(id.to_string()) {
+                return Err(CoreError::Other("Security scan already in progress".to_string()));
+            }
+        }
+        let result = self.run_security_scan_inner(id).await;
+        {
+            let mut scanning = self.scanning.lock().expect("scanning lock poisoned");
+            scanning.remove(id);
+        }
+        result
+    }
+
+    async fn run_security_scan_inner(&self, id: &str) -> Result<SecurityReport, CoreError> {
         let (target_path, filename, url) = {
             let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
             let t = tasks

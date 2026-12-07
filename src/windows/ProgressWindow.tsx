@@ -408,12 +408,17 @@ export function ProgressWindow({ taskId }: { taskId: string }) {
                 <span className="font-medium">Fast 3-Layer Security Shield</span>
                 <button
                   type="button"
-                  disabled={task.status !== "completed"}
+                  disabled={
+                    task.status !== "completed" ||
+                    task.securityReport?.status === "scanning"
+                  }
                   onClick={() => void rescanTaskSecurity(task.id)}
                   className="rounded border px-2.5 py-1 text-[12px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-45"
                   style={{ borderColor: "var(--border-strong)" }}
                 >
-                  Rescan file
+                  {task.securityReport?.status === "scanning"
+                    ? "Scanning..."
+                    : "Rescan file"}
                 </button>
               </div>
               <div>
@@ -530,12 +535,20 @@ export function ProgressWindow({ taskId }: { taskId: string }) {
               </button>
               <button
                 type="button"
+                disabled={task.securityReport?.status === "malicious"}
+                title={
+                  task.securityReport?.status === "malicious"
+                    ? "Blocked: Security Shield flagged this file as a threat"
+                    : "Open file"
+                }
                 onClick={() => void openFile(task.id)}
-                className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[12.5px] font-semibold text-white"
+                className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[12.5px] font-semibold text-white disabled:opacity-40"
                 style={{ backgroundColor: "var(--emerald)" }}
               >
                 <ExternalLink size={14} />
-                Open file
+                {task.securityReport?.status === "malicious"
+                  ? "Blocked (Threat)"
+                  : "Open file"}
               </button>
             </>
           ) : task.status === "running" ? (

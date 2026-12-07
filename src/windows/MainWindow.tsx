@@ -193,6 +193,8 @@ export function MainWindow() {
   }, [settings?.clipboardMonitorEnabled, openFileInfoWindow]);
 
   const detectedSource = useMemo(() => detectUrlSource(quickUrl), [quickUrl]);
+  const effectiveQuickFormat: MediaFormat =
+    detectedSource?.kind === "media" ? quickFormat : "auto";
 
   const handleQuickDownload = async () => {
     const clean = quickUrl.trim();
@@ -202,7 +204,7 @@ export function MainWindow() {
     try {
       const created = await addTask({
         url: clean,
-        mediaFormat: quickFormat,
+        mediaFormat: effectiveQuickFormat,
         startImmediately: true,
       });
       setQuickUrl("");
@@ -261,6 +263,11 @@ export function MainWindow() {
     [tasks, selectedTaskIds],
   );
   const primaryTask = selectedTasks[0] ?? null;
+
+  useEffect(() => {
+    setRelinkOpen(false);
+    setRelinkUrl("");
+  }, [primaryTask?.id]);
 
   const activeRunning = useMemo(
     () => tasks.filter((t) => t.status === "running"),
@@ -397,12 +404,17 @@ export function MainWindow() {
             )}
           </div>
 
-          {/* Inline Video / Audio Format Selector */}
+          {/* Inline Video / Audio Format Selector (active for media platforms) */}
           <select
-            value={quickFormat}
+            value={effectiveQuickFormat}
+            disabled={detectedSource !== null && detectedSource.kind !== "media"}
             onChange={(e) => setQuickFormat(e.target.value as MediaFormat)}
-            title="Output format for video/audio links"
-            className="h-[34px] rounded-lg border px-2.5 text-[12.5px] outline-none"
+            title={
+              detectedSource !== null && detectedSource.kind !== "media"
+                ? "Direct & Google Drive links always preserve their original file format"
+                : "Output format for YouTube / SoundCloud / video links"
+            }
+            className="h-[34px] rounded-lg border px-2.5 text-[12.5px] outline-none disabled:opacity-50"
             style={{
               backgroundColor: "var(--bg-canvas)",
               borderColor: "var(--border-strong)",

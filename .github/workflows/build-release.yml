@@ -59,17 +59,10 @@ jobs:
             os: macos-14
             target: aarch64-apple-darwin
             artifact_name: VelocityDM-macOS-AppleSilicon-M3
-            bundle_paths: |
-              target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-              target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
           - label: Windows x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_name: VelocityDM-Windows-x64
-            bundle_paths: |
-              target/x86_64-pc-windows-msvc/release/velocity-dm.exe
-              target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-              target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
     steps:
       - uses: actions/checkout@v4
 
@@ -90,24 +83,36 @@ jobs:
           npm --prefix extension ci
           npm --prefix extension run build
 
-      - name: Build Tauri app (${{ matrix.target }})
-        run: npx tauri build --target ${{ matrix.target }}
-
-      - name: Package macOS .app archive if present
+      - name: Build macOS Apple Silicon .app + ad-hoc sign + .dmg
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          APP_DIR="target/${{ matrix.target }}/release/bundle/macos"
-          if [ -d "$APP_DIR/VelocityDM.app" ]; then
-            tar -czf "$APP_DIR/VelocityDM-macOS-AppleSilicon.app.tar.gz" -C "$APP_DIR" VelocityDM.app
-          fi
+          npx tauri build --target aarch64-apple-darwin --bundles app
+          mkdir -p dist-artifacts
+          APP_PATH="target/aarch64-apple-darwin/release/bundle/macos/VelocityDM.app"
+          codesign --force --deep --sign - "$APP_PATH"
+          tar -czf "dist-artifacts/VelocityDM-0.2.0-macOS-AppleSilicon.app.tar.gz" -C "target/aarch64-apple-darwin/release/bundle/macos" "VelocityDM.app"
+          mkdir -p dmg-stage
+          cp -R "$APP_PATH" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "VelocityDM" -srcfolder dmg-stage -ov -format UDZO "dist-artifacts/VelocityDM-0.2.0-macOS-AppleSilicon.dmg"
+
+      - name: Build Windows x64 standalone .exe + NSIS/MSI installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npx.cmd tauri build --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path dist-artifacts | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\velocity-dm.exe" "dist-artifacts\VelocityDM-0.2.0-Windows-x64-portable.exe"
+          Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\nsis\*.exe" -ErrorAction SilentlyContinue | Copy-Item -Destination dist-artifacts
+          Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | Copy-Item -Destination dist-artifacts
 
       - name: Upload desktop build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.bundle_paths }}
-          if-no-files-found: warn
+          path: dist-artifacts/*
+          if-no-files-found: error
 
       - name: Upload MV3 browser extension artifact
         if: runner.os == 'macOS'
@@ -136,8 +141,8 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            release-artifacts/VelocityDM-macOS-AppleSilicon-M3/*.dmg
-            release-artifacts/VelocityDM-macOS-AppleSilicon-M3/*.tar.gz
-            release-artifacts/VelocityDM-Windows-x64/*.exe
-            release-artifacts/VelocityDM-Windows-x64/*.msi
+            release-artifacts/VelocityDM-macOS-AppleSilicon-M3/**/*.dmg
+            release-artifacts/VelocityDM-macOS-AppleSilicon-M3/**/*.tar.gz
+            release-artifacts/VelocityDM-Windows-x64/**/*.exe
+            release-artifacts/VelocityDM-Windows-x64/**/*.msi
             release-artifacts/VelocityDM-Browser-Extension-MV3.zip

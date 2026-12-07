@@ -328,7 +328,11 @@ export function TaskTable({
                 key={row.id}
                 onClick={(e) => handleRowClick(e, task.id)}
                 onDoubleClick={() => {
-                  if (task.status === "completed") {
+                  // Never auto-launch a file flagged malicious by Security Shield — open Progress inspector instead
+                  if (
+                    task.status === "completed" &&
+                    task.securityReport?.status !== "malicious"
+                  ) {
                     onOpenFile(task.id);
                   } else {
                     onOpenProgress(task.id);
@@ -426,11 +430,13 @@ export function TaskTable({
 
           {contextMenu.task.status === "completed" && (
             <>
-              <ContextItem
-                icon={<ExternalLink size={14} />}
-                label="Open file"
-                onClick={() => onOpenFile(contextMenu.task.id)}
-              />
+              {contextMenu.task.securityReport?.status !== "malicious" && (
+                <ContextItem
+                  icon={<ExternalLink size={14} />}
+                  label="Open file"
+                  onClick={() => onOpenFile(contextMenu.task.id)}
+                />
+              )}
               <ContextItem
                 icon={<ShieldCheck size={14} />}
                 label="Rescan security"

@@ -113,9 +113,10 @@ impl DownloadPack for YtDlpPack {
         let Some(host) = parsed.host_str() else {
             return false;
         };
-        MEDIA_SITE_HOSTS
-            .iter()
-            .any(|h| host.eq_ignore_ascii_case(h))
+        let lower_host = host.to_ascii_lowercase();
+        MEDIA_SITE_HOSTS.iter().any(|h| {
+            lower_host == *h || lower_host.ends_with(&format!(".{h}"))
+        })
     }
 
     async fn probe(
@@ -185,7 +186,17 @@ impl DownloadPack for YtDlpPack {
             "download:VDM_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s",
         ]);
 
-        if let Some(ffmpeg) = find_binary("ffmpeg", self.app_data_dir.as_deref()) {
+        let ffmpeg_bin = find_binary("ffmpeg", self.app_data_dir.as_deref());
+        if matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a)
+            && ffmpeg_bin.is_none()
+        {
+            return Err(CoreError::Other(
+                "MP3/M4A audio extraction requires ffmpeg. Install ffmpeg (Windows: 'winget install Gyan.FFmpeg', macOS: 'brew install ffmpeg') or place ffmpeg in VelocityDM's bin folder."
+                    .to_string(),
+            ));
+        }
+
+        if let Some(ffmpeg) = ffmpeg_bin {
             if let Some(dir) = ffmpeg.parent() {
                 cmd.arg("--ffmpeg-location").arg(dir);
             }
@@ -287,12 +298,14 @@ impl DownloadPack for YtDlpPack {
             buf
         });
 
-        let mut lines = BufReader::new(stdout).lines();
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = Vec::new();
         let mut cancel_rx = req.cancel_rx.clone();
         let mut reported_final_path: Option<PathBuf> = None;
 
         loop {
-            let line_opt = tokio::select! {
+            line_buf.clear();
+            let bytes_read = tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
@@ -302,9 +315,12 @@ impl DownloadPack for YtDlpPack {
                     }
                     continue;
                 }
-                l = lines.next_line() => l?,
+                res = reader.read_until(b'\n', &mut line_buf) => res?,
             };
-            let Some(line) = line_opt else { break };
+            if bytes_read == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&line_buf);
             let trimmed = line.trim();
 
             if let Some(path_str) = trimmed.strip_prefix("VDM_FINAL:") {

@@ -22,6 +22,13 @@ pub fn sanitize_filename(raw: &str) -> String {
 
     let mut cleaned: String = base
         .chars()
+        .filter(|c| {
+            // Strip Unicode BiDi / RTLO spoofing characters so they can never be written to disk
+            !matches!(
+                c,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+            )
+        })
         .map(|c| {
             if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
                 || (c as u32) < 0x20

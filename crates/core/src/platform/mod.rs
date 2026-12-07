@@ -158,14 +158,21 @@ pub async fn install_ytdlp_binary(app_data_dir: &Path) -> Result<PathBuf, CoreEr
 
     let final_path = bin_dir.join(target_name);
     let tmp_path = bin_dir.join(format!("{target_name}.tmp"));
-    let mut file = tokio::fs::File::create(&tmp_path).await?;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| CoreError::Other(e.to_string()))?;
-        file.write_all(&bytes).await?;
+    let write_res: Result<(), CoreError> = async {
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| CoreError::Other(e.to_string()))?;
+            file.write_all(&bytes).await?;
+        }
+        file.flush().await?;
+        Ok(())
     }
-    file.flush().await?;
-    drop(file);
+    .await;
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
 
     #[cfg(unix)]
     {

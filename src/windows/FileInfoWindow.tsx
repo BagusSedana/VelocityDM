@@ -184,7 +184,10 @@ export function FileInfoWindow({ initialUrl }: { initialUrl?: string }) {
               type="url"
               autoFocus
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => {
+                setUrl(e.target.value);
+                setProbed(null);
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void runProbe(url);
               }}

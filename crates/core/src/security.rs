@@ -66,6 +66,13 @@ impl MagicKind {
     }
 }
 
+const BINARY_MEDIA_OR_DOC_EXTS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "ts",
+    "mp3", "m4a", "flac", "wav", "ogg", "aac", "opus",
+    "jpg", "jpeg", "png", "gif", "webp", "bmp",
+    "pdf",
+];
+
 const SAFE_MEDIA_OR_DOC_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "ts",
     "mp3", "m4a", "flac", "wav", "ogg", "aac", "opus",
@@ -82,7 +89,7 @@ const RISKY_EXTS: &[&str] = &[
 
 const DANGEROUS_SECOND_EXTS: &[&str] = &[
     "exe", "scr", "bat", "cmd", "vbs", "vbe", "ps1", "lnk", "hta", "com", "pif", "msi", "app",
-    "command",
+    "command", "js", "jse", "jar", "wsf", "reg", "sh", "dmg", "pkg", "dll",
 ];
 
 pub fn detect_magic_bytes(header: &[u8]) -> MagicKind {
@@ -155,7 +162,6 @@ pub fn detect_magic_bytes(header: &[u8]) -> MagicKind {
         return MagicKind::GifImage;
     }
 
-    // Text-based Windows batch / PowerShell disguised payload check
     if let Ok(text) = std::str::from_utf8(&header[..header.len().min(512)]) {
         let lower = text.trim_start().to_ascii_lowercase();
         if lower.starts_with("@echo off")
@@ -170,6 +176,19 @@ pub fn detect_magic_bytes(header: &[u8]) -> MagicKind {
     MagicKind::Unknown
 }
 
+fn strip_auto_rename_suffix(segment: &str) -> &str {
+    // Handles ConflictPolicy::AutoRename turning "movie.mp4.exe" into "movie.mp4 (1).exe"
+    if let Some(open) = segment.rfind(" (") {
+        if segment.ends_with(')') {
+            let num = &segment[open + 2..segment.len() - 1];
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                return &segment[..open];
+            }
+        }
+    }
+    segment
+}
+
 pub fn has_suspicious_filename(filename: &str) -> bool {
     // 1. Unicode BiDi / RTLO spoofing (e.g. "video\u{202E}4pm.exe")
     if filename.chars().any(|c| {
@@ -181,12 +200,12 @@ pub fn has_suspicious_filename(filename: &str) -> bool {
         return true;
     }
 
-    // 2. Classic double extension trick ("movie.mp4.exe", "invoice.pdf.scr", "song.mp3.bat")
+    // 2. Classic double extension trick ("movie.mp4.exe", "movie.mp4 (1).exe", "invoice.pdf.scr")
     let lower = filename.to_ascii_lowercase();
     let parts: Vec<&str> = lower.split('.').collect();
     if parts.len() >= 3 {
         let last = *parts.last().unwrap_or(&"");
-        let prev = parts[parts.len() - 2];
+        let prev = strip_auto_rename_suffix(parts[parts.len() - 2]);
         if DANGEROUS_SECOND_EXTS.contains(&last) && SAFE_MEDIA_OR_DOC_EXTS.contains(&prev) {
             return true;
         }
@@ -201,10 +220,16 @@ pub fn is_extension_spoofed(filename: &str, magic: &MagicKind) -> bool {
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
 
-    SAFE_MEDIA_OR_DOC_EXTS.contains(&ext.as_str()) && magic.is_executable_binary()
+    // Only flag spoofing for binary media/document formats (avoids false positives on plain .txt/.csv docs)
+    BINARY_MEDIA_OR_DOC_EXTS.contains(&ext.as_str()) && magic.is_executable_binary()
 }
 
-pub fn needs_deep_av_scan(filename: &str, magic: &MagicKind, spoofed: bool, suspicious: bool) -> bool {
+pub fn needs_deep_av_scan(
+    filename: &str,
+    magic: &MagicKind,
+    spoofed: bool,
+    suspicious: bool,
+) -> bool {
     if spoofed || suspicious || magic.is_executable_binary() {
         return true;
     }
@@ -216,23 +241,39 @@ pub fn needs_deep_av_scan(filename: &str, magic: &MagicKind, spoofed: bool, susp
     RISKY_EXTS.contains(&ext.as_str())
 }
 
-fn read_header_and_sha256(path: &Path) -> std::io::Result<(Vec<u8>, String)> {
+fn read_header_sha256_and_quarantine(
+    path: &Path,
+    source_url: &str,
+) -> std::io::Result<(Vec<u8>, String)> {
+    // Verify file still exists BEFORE writing OS quarantine/ADS so we never create a 0-byte ghost file
+    if !path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "file no longer exists",
+        ));
+    }
+
     let mut file = File::open(path)?;
-    let mut header = vec![0u8; 4096];
-    let head_n = file.read(&mut header)?;
-    header.truncate(head_n);
-
+    let mut header = Vec::with_capacity(4096);
     let mut hasher = Sha256::new();
-    hasher.update(&header);
-
     let mut buf = vec![0u8; 256 * 1024];
+
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        if header.len() < 4096 {
+            let take = (4096 - header.len()).min(n);
+            header.extend_from_slice(&buf[..take]);
+        }
         hasher.update(&buf[..n]);
     }
+    drop(file);
+
+    // Apply OS Mark-of-the-Web / Gatekeeper quarantine inside blocking pool while file exists
+    apply_download_quarantine(path, source_url);
+
     Ok((header, hex::encode(hasher.finalize())))
 }
 
@@ -249,7 +290,6 @@ async fn query_hash_reputation(
         return (false, None, 0, None);
     };
 
-    // 1. Optional VirusTotal v3 hash lookup (zero file upload)
     let vt_key = vt_api_key.trim();
     if !vt_key.is_empty() {
         let url = format!("https://www.virustotal.com/api/v3/files/{sha256}");
@@ -274,13 +314,10 @@ async fn query_hash_reputation(
                         return (true, Some("VirusTotal".to_string()), 0, None);
                     }
                 }
-            } else if resp.status().as_u16() == 404 {
-                // Unknown to VirusTotal -> continue to MalwareBazaar
             }
         }
     }
 
-    // 2. MalwareBazaar free SHA-256 hash lookup (zero file upload, ~150ms)
     if let Ok(resp) = client
         .post("https://mb-api.abuse.ch/api/v1/")
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -357,8 +394,10 @@ async fn run_os_av_scan(path: &Path) -> (bool, Option<String>, Option<String>) {
 
     #[cfg(target_os = "macos")]
     {
+        // macOS Gatekeeper quarantine xattr was applied, but no local signature AV scan ran;
+        // report av_scanned = false so executables are never falsely claimed AV-verified.
         let _ = path;
-        (true, Some("macOS Gatekeeper Quarantine".to_string()), None)
+        (false, Some("macOS Gatekeeper Quarantine".to_string()), None)
     }
 
     #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -369,8 +408,6 @@ async fn run_os_av_scan(path: &Path) -> (bool, Option<String>, Option<String>) {
 }
 
 /// Runs the Fast 3-Layer Security Shield on a completed download file.
-/// - Safe media (.mp3/.mp4/.mkv/.pdf/.jpg) with matching magic bytes skips heavy AV -> typically < 250ms.
-/// - Disguised executables, double-extension spoofs, or known malware hashes are flagged immediately.
 pub async fn scan_downloaded_file(
     path: &Path,
     filename: &str,
@@ -396,12 +433,12 @@ pub async fn scan_downloaded_file(
         };
     }
 
-    // Apply OS Mark-of-the-Web / Gatekeeper quarantine
-    apply_download_quarantine(path, source_url);
-
-    // Layer 1 + Fast Streaming SHA-256 in a single sequential pass
     let path_owned = path.to_path_buf();
-    let read_res = tokio::task::spawn_blocking(move || read_header_and_sha256(&path_owned)).await;
+    let url_owned = source_url.to_string();
+    let read_res = tokio::task::spawn_blocking(move || {
+        read_header_sha256_and_quarantine(&path_owned, &url_owned)
+    })
+    .await;
     let (header, sha256) = match read_res {
         Ok(Ok(pair)) => pair,
         _ => {
@@ -434,7 +471,7 @@ pub async fn scan_downloaded_file(
         (false, None, 0, None)
     };
 
-    // Layer 3: Smart selective OS AV scan ONLY for risky files (skips clean verified media for instant UX!)
+    // Layer 3: Smart selective OS AV scan ONLY for risky files (skips clean verified media!)
     let deep_needed = needs_deep_av_scan(filename, &magic, spoofing_detected, suspicious_filename);
     let (av_scanned, av_engine, av_alert) =
         if deep_needed && settings.security_deep_av_for_executables {
@@ -445,7 +482,7 @@ pub async fn scan_downloaded_file(
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
-    // Synthesize final security verdict
+    // Synthesize honest final verdict: never claim "Verified safe" for risky executables if neither AV nor hash lookup completed
     let (status, summary) = if let Some(threat) = av_alert {
         (SecurityStatus::Malicious, threat)
     } else if let Some(rep_threat) = rep_alert {
@@ -466,6 +503,14 @@ pub async fn scan_downloaded_file(
         (
             SecurityStatus::Warning,
             "Caution: Suspicious double extension or hidden Unicode filename detected".to_string(),
+        )
+    } else if deep_needed && !av_scanned && !rep_checked {
+        (
+            SecurityStatus::Warning,
+            format!(
+                "Caution: Unverified executable/archive (AV & hash reputation did not complete, {} ms)",
+                elapsed_ms
+            ),
         )
     } else {
         let mut checks = Vec::new();

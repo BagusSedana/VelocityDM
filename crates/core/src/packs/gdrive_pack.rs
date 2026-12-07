@@ -10,8 +10,8 @@ use std::sync::Arc;
 use url::Url;
 
 /// Handles public Google Drive share links (`drive.google.com/file/d/<ID>`, `open?id=`, `uc?id=`,
-/// and `drive.usercontent.google.com/download`), resolves Google's large-file virus-scan confirmation
-/// form automatically, and delegates transfer to `HttpPack` for full multi-segment speed.
+/// `docs.google.com/uc?id=`, and `drive.usercontent.google.com/download`), resolves Google's
+/// large-file virus-scan confirmation form automatically, and delegates transfer to `HttpPack`.
 pub struct GoogleDrivePack {
     transport: Arc<dyn HttpTransport>,
     http_pack: Arc<HttpPack>,
@@ -33,12 +33,15 @@ impl GoogleDrivePack {
         let Some(file_id) = extract_gdrive_file_id(url) else {
             return Ok(url.to_string());
         };
-        let direct = format!(
-            "https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
-        );
+        let direct = Url::parse_with_params(
+            "https://drive.usercontent.google.com/download",
+            &[("id", file_id.as_str()), ("export", "download"), ("confirm", "t")],
+        )
+        .map_err(|e| CoreError::InvalidUrl(e.to_string()))?
+        .to_string();
 
-        // Quick probe: if Google serves a real file (not text/html warning interstitial), use it directly!
-        if let Ok(remote) = self.transport.probe(&direct, headers).await {
+        let probe_res = self.transport.probe(&direct, headers).await;
+        if let Ok(remote) = probe_res {
             let is_html = remote
                 .content_type
                 .as_deref()
@@ -49,30 +52,38 @@ impl GoogleDrivePack {
             }
         }
 
-        // Fallback: fetch small HTML confirmation page and extract confirm/uuid tokens
-        if let Ok(mut resp) = self.transport.open_stream(&direct, headers, None).await {
-            let mut buf = Vec::new();
-            while let Some(chunk) = resp.stream.next().await {
-                if let Ok(b) = chunk {
-                    buf.extend_from_slice(&b);
-                    if buf.len() > 256 * 1024 {
-                        break;
-                    }
-                }
+        let mut resp = self.transport.open_stream(&direct, headers, None).await?;
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.stream.next().await {
+            let b = chunk?;
+            buf.extend_from_slice(&b);
+            if buf.len() > 256 * 1024 {
+                break;
             }
-            if let Ok(html) = String::from_utf8(buf) {
-                if let Some(confirmed) = parse_gdrive_confirm_url(&file_id, &html) {
-                    return Ok(confirmed);
-                }
-                let lower = html.to_ascii_lowercase();
-                if lower.contains("accounts.google.com") || lower.contains("servicelogin") {
-                    return Err(CoreError::PermanentHttp(403));
-                }
+        }
+        if let Ok(html) = String::from_utf8(buf) {
+            if let Some(confirmed) = parse_gdrive_confirm_url(&file_id, &html) {
+                return Ok(confirmed);
+            }
+            let lower = html.to_ascii_lowercase();
+            if lower.contains("accounts.google.com") || lower.contains("servicelogin") {
+                return Err(CoreError::Other(
+                    "Google Drive link requires sign-in. Set sharing to 'Anyone with the link' first."
+                        .to_string(),
+                ));
             }
         }
 
         Ok(direct)
     }
+}
+
+fn is_valid_gdrive_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 pub fn extract_gdrive_file_id(raw_url: &str) -> Option<String> {
@@ -88,21 +99,19 @@ pub fn extract_gdrive_file_id(raw_url: &str) -> Option<String> {
         return None;
     }
 
-    // 1. /file/d/<ID>/view or /d/<ID>
     let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
     for i in 0..segs.len() {
         if segs[i] == "d" {
             if let Some(id) = segs.get(i + 1) {
-                if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                if is_valid_gdrive_id(id) {
                     return Some((*id).to_string());
                 }
             }
         }
     }
 
-    // 2. ?id=<ID>
     for (k, v) in parsed.query_pairs() {
-        if k == "id" && !v.is_empty() {
+        if k == "id" && is_valid_gdrive_id(&v) {
             return Some(v.into_owned());
         }
     }
@@ -111,24 +120,38 @@ pub fn extract_gdrive_file_id(raw_url: &str) -> Option<String> {
 
 pub fn parse_gdrive_confirm_url(file_id: &str, html: &str) -> Option<String> {
     let extract_input = |name: &str| -> Option<String> {
-        let needle = format!("name=\"{name}\"");
-        let idx = html.find(&needle)?;
-        let slice = &html[idx..html.len().min(idx + 240)];
-        let val_start = slice.find("value=\"")? + 7;
-        let rest = &slice[val_start..];
-        let val_end = rest.find('"')?;
-        Some(rest[..val_end].to_string())
+        for needle in [format!("name=\"{name}\""), format!("name='{name}'")] {
+            if let Some(idx) = html.find(&needle) {
+                // Strictly stay inside the enclosing <input ...> element
+                let tag_start = html[..idx].rfind('<').unwrap_or(0);
+                let tag_end = html[idx..].find('>').map(|e| idx + e).unwrap_or(html.len());
+                let slice = &html[tag_start..tag_end];
+                for (prefix, quote) in [("value=\"", '"'), ("value='", '\'')] {
+                    if let Some(vpos) = slice.find(prefix) {
+                        let rest = &slice[vpos + prefix.len()..];
+                        if let Some(vend) = rest.find(quote) {
+                            return Some(rest[..vend].to_string());
+                        }
+                    }
+                }
+            }
+        }
+        None
     };
 
     let confirm = extract_input("confirm")?;
-    let mut url = format!(
-        "https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm={confirm}"
-    );
-    if let Some(uuid) = extract_input("uuid") {
-        url.push_str("&uuid=");
-        url.push_str(&uuid);
+    let uuid = extract_input("uuid");
+    let mut params: Vec<(&str, &str)> = vec![
+        ("id", file_id),
+        ("export", "download"),
+        ("confirm", confirm.as_str()),
+    ];
+    if let Some(ref u) = uuid {
+        params.push(("uuid", u.as_str()));
     }
-    Some(url)
+    Url::parse_with_params("https://drive.usercontent.google.com/download", &params)
+        .ok()
+        .map(|u| u.to_string())
 }
 
 #[async_trait]
@@ -155,7 +178,15 @@ impl DownloadPack for GoogleDrivePack {
     }
 
     async fn run_download(&self, mut req: DownloadRequest) -> Result<DownloadResult, CoreError> {
-        let direct = self.resolve_direct_url(&req.url, &req.headers).await?;
+        if *req.cancel_rx.borrow() {
+            return Err(CoreError::Cancelled);
+        }
+        let mut cancel_rx = req.cancel_rx.clone();
+        let direct = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Err(CoreError::Cancelled),
+            res = self.resolve_direct_url(&req.url, &req.headers) => res?,
+        };
         req.url = direct;
         self.http_pack.run_download(req).await
     }

@@ -45,19 +45,24 @@ fn test_security_shield_detects_magic_byte_spoofing_and_filename_tricks() {
     assert!(!is_extension_spoofed("track.mp3", &mp3_magic));
     assert!(!needs_deep_av_scan("track.mp3", &mp3_magic, false, false));
 
-    // Double-extension & Unicode RTLO filename tricks
+    // Double-extension (including AutoRename " (1)" suffix) & Unicode RTLO filename tricks
     assert!(has_suspicious_filename("movie.mp4.exe"));
+    assert!(has_suspicious_filename("movie.mp4 (1).exe"));
     assert!(has_suspicious_filename("invoice.pdf.scr"));
     assert!(has_suspicious_filename("song\u{202E}3pm.exe"));
     assert!(!has_suspicious_filename("archive.tar.gz"));
     assert!(!has_suspicious_filename("lecture.01.mp4"));
+
+    // sanitize_filename must strip RTLO override characters before saving to disk
+    let cleaned = velocity_core::file_writer::sanitize_filename("song\u{202E}3pm.exe");
+    assert!(!cleaned.contains('\u{202E}'));
 }
 
 #[tokio::test]
 async fn test_security_scan_flags_spoofed_mp4_immediately_and_fast_passes_real_mp3() {
     let dir = tempdir().unwrap();
 
-    // Disable external network lookup for deterministic unit timing
+    // Disable external network lookup & deep AV for deterministic unit timing
     let mut settings = AppSettings::default();
     settings.security_scan_enabled = true;
     settings.security_hash_lookup_enabled = false;
@@ -69,6 +74,12 @@ async fn test_security_scan_flags_spoofed_mp4_immediately_and_fast_passes_real_m
     assert_eq!(bad_report.status, SecurityStatus::Malicious);
     assert!(bad_report.spoofing_detected);
     assert!(bad_report.sha256.is_some());
+
+    // Unverified executable without AV/reputation MUST be Warning, never falsely Clean
+    let exe_path = dir.path().join("installer.exe");
+    std::fs::write(&exe_path, b"MZ\x90\x00\x03\x00\x00\x00installer-bytes").unwrap();
+    let unverified_exe = scan_downloaded_file(&exe_path, "installer.exe", "https://cdn.example/installer.exe", &settings).await;
+    assert_eq!(unverified_exe.status, SecurityStatus::Warning);
 
     let good_path = dir.path().join("podcast.mp3");
     std::fs::write(&good_path, b"ID3\x03\x00\x00\x00\x00\x00\x10sample-mp3-audio-frames").unwrap();
@@ -90,9 +101,14 @@ fn test_google_drive_and_universal_media_pack_matching() {
         Some("XYZ_987".to_string())
     );
     assert_eq!(
+        extract_gdrive_file_id("https://docs.google.com/uc?id=DOC_555&export=download"),
+        Some("DOC_555".to_string())
+    );
+    assert_eq!(
         extract_gdrive_file_id("https://drive.usercontent.google.com/download?id=ZZZ123&export=download"),
         Some("ZZZ123".to_string())
     );
+    assert_eq!(extract_gdrive_file_id("https://drive.google.com/drive/folders/123"), None);
     assert_eq!(extract_gdrive_file_id("https://example.com/file/d/123"), None);
 
     let html = r#"<form id="download-form" action="https://drive.usercontent.google.com/download"><input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="abc-999"></form>"#;
@@ -104,8 +120,10 @@ fn test_google_drive_and_universal_media_pack_matching() {
     let ytdlp = YtDlpPack::new(None);
     assert!(ytdlp.matches("https://music.youtube.com/watch?v=abc123"));
     assert!(ytdlp.matches("https://soundcloud.com/artist/track"));
+    assert!(ytdlp.matches("https://myband.bandcamp.com/track/demo"));
+    assert!(ytdlp.matches("https://old.reddit.com/r/videos/comments/abc/demo"));
+    assert!(ytdlp.matches("https://vt.tiktok.com/ZS8abc123/"));
     assert!(ytdlp.matches("https://x.com/user/status/123456"));
-    assert!(ytdlp.matches("https://www.tiktok.com/@user/video/123"));
 }
 
 #[tokio::test]

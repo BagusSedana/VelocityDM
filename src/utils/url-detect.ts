@@ -43,7 +43,14 @@ export function detectUrlSource(raw: string): DetectedSource | null {
   if (host === "spotify.com" || host.endsWith(".spotify.com")) {
     return { label: "Spotify (DRM protected)", kind: "drm_unsupported" };
   }
-  if (host === "drive.google.com" || host === "drive.usercontent.google.com") {
+  if (
+    (host === "drive.google.com" &&
+      (parsed.pathname.includes("/d/") || parsed.searchParams.has("id"))) ||
+    host === "drive.usercontent.google.com" ||
+    (host === "docs.google.com" &&
+      parsed.pathname === "/uc" &&
+      parsed.searchParams.has("id"))
+  ) {
     return { label: "Google Drive", kind: "gdrive" };
   }
   if (parsed.pathname.toLowerCase().endsWith(".m3u8")) {
