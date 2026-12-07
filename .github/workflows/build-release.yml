@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14]
+        os: [windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -56,7 +56,7 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon (M1/M2/M3 Pro)
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: VelocityDM-macOS-AppleSilicon-M3
           - label: Windows x64
