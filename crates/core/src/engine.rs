@@ -299,6 +299,21 @@ impl Engine {
         Ok(())
     }
 
+    pub async fn inspect_instagram_grid(
+        &self,
+        url_or_username: &str,
+        browser_cookies: Option<String>,
+        cookie_header: Option<String>,
+    ) -> Result<crate::instagram_grid::InstagramGridResponse, CoreError> {
+        crate::instagram_grid::inspect_instagram_grid(
+            Some(self.data_dir.as_path()),
+            url_or_username,
+            browser_cookies.as_deref(),
+            cookie_header.as_deref(),
+        )
+        .await
+    }
+
     pub async fn shutdown(&self) {
         let _ = self.scheduler_stop_tx.send(true);
         if let Some(b) = self.bridge.lock().expect("bridge lock").take() {

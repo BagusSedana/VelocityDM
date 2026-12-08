@@ -432,3 +432,16 @@ pub fn open_search_in_browser(
         .open_url(search_url.as_str(), None::<&str>)
         .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub async fn inspect_instagram_grid(
+    engine: State<'_, EngineState>,
+    input: String,
+    browser_cookies: Option<String>,
+    cookie_header: Option<String>,
+) -> Result<velocity_core::instagram_grid::InstagramGridResponse, String> {
+    engine
+        .inspect_instagram_grid(&input, browser_cookies, cookie_header)
+        .await
+        .map_err(|e| e.to_string())
+}

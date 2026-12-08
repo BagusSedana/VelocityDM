@@ -53,6 +53,31 @@ function isPinterestHost(host: string): boolean {
   return false;
 }
 
+function isInstagramProfilePath(pathname: string): boolean {
+  const segs = pathname.split("/").filter((s) => s.trim().length > 0);
+  if (segs.length === 0) return false;
+  const first = segs[0].toLowerCase();
+  const reserved = new Set([
+    "p",
+    "reel",
+    "reels",
+    "tv",
+    "stories",
+    "explore",
+    "accounts",
+    "direct",
+    "about",
+  ]);
+  if (reserved.has(first)) return false;
+  if (
+    segs.length >= 2 &&
+    ["p", "reel", "reels", "tv"].includes(segs[1].toLowerCase())
+  ) {
+    return false;
+  }
+  return /^[a-z0-9._]{1,30}$/.test(first);
+}
+
 export function detectUrlSource(raw: string): DetectedSource | null {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
@@ -87,7 +112,14 @@ export function detectUrlSource(raw: string): DetectedSource | null {
   }
   if (MEDIA_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) {
     if (host.includes("youtu")) return { label: "YouTube", kind: "media" };
-    if (host.includes("instagram")) return { label: "Instagram", kind: "media" };
+    if (host.includes("instagram")) {
+      return {
+        label: isInstagramProfilePath(parsed.pathname)
+          ? "Instagram Profile"
+          : "Instagram",
+        kind: "media",
+      };
+    }
     if (host.includes("soundcloud")) return { label: "SoundCloud", kind: "media" };
     if (host.includes("bilibili") || host === "b23.tv") return { label: "Bilibili", kind: "media" };
     if (host.includes("tiktok")) return { label: "TikTok", kind: "media" };
@@ -98,3 +130,4 @@ export function detectUrlSource(raw: string): DetectedSource | null {
   }
   return { label: "Direct link", kind: "direct" };
 }
+

@@ -56,4 +56,18 @@ describe("detectUrlSource", () => {
       detectUrlSource("https://pinterest.evil.com/pin/123"),
     ).toEqual({ label: "Direct link", kind: "direct" });
   });
+
+  it("distinguishes Instagram profile URLs from carousel/post and reel URLs", () => {
+    expect(
+      detectUrlSource("https://www.instagram.com/pukat.denpasar/"),
+    ).toEqual({ label: "Instagram Profile", kind: "media" });
+
+    expect(
+      detectUrlSource("https://www.instagram.com/p/C9xAbCdEfGh/"),
+    ).toEqual({ label: "Instagram", kind: "media" });
+
+    expect(
+      detectUrlSource("https://www.instagram.com/user123/reel/DR123456/"),
+    ).toEqual({ label: "Instagram", kind: "media" });
+  });
 });

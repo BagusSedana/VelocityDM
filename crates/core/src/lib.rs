@@ -4,6 +4,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod file_writer;
+pub mod instagram_grid;
 pub mod models;
 pub mod packs;
 pub mod platform;

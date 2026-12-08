@@ -208,3 +208,36 @@ export type EngineEventDto =
       queueId: string;
       action: PostQueueAction;
     };
+
+export interface InstagramGridSlideDto {
+  index: number;
+  mediaUrl: string;
+  thumbnailUrl: string;
+  thumbnailDataUrl: string | null;
+  ext: string;
+  isVideo: boolean;
+  suggestedFilename: string;
+}
+
+export interface InstagramGridItemDto {
+  id: string;
+  shortcode: string;
+  postUrl: string;
+  downloadUrl: string;
+  thumbnailUrl: string;
+  thumbnailDataUrl: string | null;
+  kind: "photo" | "video" | "carousel" | string;
+  slideCount: number;
+  caption: string;
+  suggestedFilename: string;
+  slides: InstagramGridSlideDto[];
+}
+
+export interface InstagramGridResponseDto {
+  mode: "profile" | "carousel" | "post" | string;
+  username: string;
+  sourceUrl: string;
+  totalItems: number;
+  notice: string | null;
+  items: InstagramGridItemDto[];
+}
