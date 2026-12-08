@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   Copy,
   ArrowUpDown,
+  Loader2,
 } from "lucide-react";
 import type { CategoryDto, DownloadQueueDto, TaskDto, TaskStatus } from "@protocol/index";
 import { SecurityBadge } from "@/components/SecurityBadge";
@@ -185,6 +186,10 @@ export function TaskTable({
         cell: (info) => {
           const t = info.row.original;
           const meta = statusMeta(t.status);
+          const isPreparing = t.status === "running" && t.downloadedBytes === 0;
+          const isIndeterminate =
+            t.status === "running" && (!t.totalSize || t.totalSize <= 0);
+          const isWaiting = t.status === "waiting";
           const pct =
             t.totalSize && t.totalSize > 0
               ? Math.min(100, (t.downloadedBytes / t.totalSize) * 100)
@@ -197,37 +202,75 @@ export function TaskTable({
                 className="relative h-1.5 w-16 shrink-0 overflow-hidden rounded-full"
                 style={{ backgroundColor: "var(--track-bg)" }}
               >
-                <div
-                  className="h-full rounded-full transition-[width] duration-150"
-                  style={{
-                    width: `${pct}%`,
-                    backgroundColor: meta.color,
-                  }}
-                />
+                {isIndeterminate || isWaiting ? (
+                  <div className="vdm-indeterminate-bar h-full rounded-full" />
+                ) : (
+                  <div
+                    className="h-full rounded-full transition-[width] duration-150"
+                    style={{
+                      width: `${pct}%`,
+                      backgroundColor: meta.color,
+                    }}
+                  />
+                )}
               </div>
-              <span
-                className="tabular-nums text-[12px] font-medium"
-                style={{ color: meta.color }}
-              >
-                {t.status === "running"
-                  ? formatPercent(t.downloadedBytes, t.totalSize)
-                  : t.status === "paused" && t.downloadedBytes > 0
-                    ? `Paused (${formatPercent(t.downloadedBytes, t.totalSize)})`
-                    : meta.label}
-              </span>
+              {isPreparing ? (
+                <span
+                  className="inline-flex items-center gap-1.5 text-[12px] font-medium"
+                  style={{ color: meta.color }}
+                >
+                  <Loader2 size={12} className="shrink-0 animate-spin" />
+                  {t.packId === "ytdlp" ? "Extracting..." : "Connecting..."}
+                </span>
+              ) : isIndeterminate ? (
+                <span
+                  className="inline-flex items-center gap-1.5 tabular-nums text-[12px] font-medium"
+                  style={{ color: meta.color }}
+                >
+                  <Loader2 size={12} className="shrink-0 animate-spin" />
+                  {formatBytes(t.downloadedBytes)}
+                </span>
+              ) : isWaiting ? (
+                <span
+                  className="inline-flex items-center gap-1.5 text-[12px] font-medium"
+                  style={{ color: meta.color }}
+                >
+                  <Loader2 size={12} className="shrink-0 animate-spin" />
+                  Starting...
+                </span>
+              ) : (
+                <span
+                  className="tabular-nums text-[12px] font-medium"
+                  style={{ color: meta.color }}
+                >
+                  {t.status === "running"
+                    ? formatPercent(t.downloadedBytes, t.totalSize)
+                    : t.status === "paused" && t.downloadedBytes > 0
+                      ? `Paused (${formatPercent(t.downloadedBytes, t.totalSize)})`
+                      : meta.label}
+                </span>
+              )}
             </div>
           );
         },
       }),
       columnHelper.accessor("speedBps", {
         header: "Speed",
-        cell: (info) => (
-          <span className="tabular-nums font-medium">
-            {info.row.original.status === "running"
-              ? formatSpeed(info.getValue())
-              : "--"}
-          </span>
-        ),
+        cell: (info) => {
+          const t = info.row.original;
+          if (t.status === "running" && t.downloadedBytes === 0 && info.getValue() === 0) {
+            return (
+              <span className="text-[12px] text-[var(--text-muted)]">
+                Preparing...
+              </span>
+            );
+          }
+          return (
+            <span className="tabular-nums font-medium">
+              {t.status === "running" ? formatSpeed(info.getValue()) : "--"}
+            </span>
+          );
+        },
       }),
       columnHelper.accessor("etaSeconds", {
         header: "Left",
