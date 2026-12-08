@@ -14,7 +14,7 @@ Paste any link or catch downloads straight from Chrome, Edge & Brave — with ze
 [![Build & Release](https://img.shields.io/github/actions/workflow/status/BagusSedana/VelocityDM/build-release.yml?label=Build%20%26%20Release&logo=github)](https://github.com/BagusSedana/VelocityDM/actions)
 [![Release](https://img.shields.io/github/v/release/BagusSedana/VelocityDM?label=release&color=2f7cf6)](https://github.com/BagusSedana/VelocityDM/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20M1%E2%80%93M3%20Pro-0ea5e9)](https://github.com/BagusSedana/VelocityDM/releases/latest)
+[![Platforms](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20M1%E2%80%93M4-0ea5e9)](https://github.com/BagusSedana/VelocityDM/releases/latest)
 [![Rust + Tauri v2](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%20v2-f97316?logo=rust)](Cargo.toml)
 
 <br />
@@ -85,19 +85,31 @@ Choose either installer from the [latest release](https://github.com/BagusSedana
 | `VelocityDM_*_x64_en-US.msi` | Enterprise / MSI package installer |
 | `VelocityDM-*-Windows-x64-portable.exe` | Single standalone portable `.exe` (no installation required) |
 
-### macOS Apple Silicon (M1 / M2 / M3 Pro)
+### macOS Apple Silicon (M1 / M2 / M3 / M4)
+
+#### Option 1 — 1-Line Terminal Install *(Recommended — zero Gatekeeper warning on macOS 15 Sequoia / 26 Tahoe)*
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BagusSedana/VelocityDM/main/scripts/install-macos.sh | bash
+```
+
+Automatically downloads the latest Apple Silicon build, installs `VelocityDM.app` to `/Applications`, clears macOS quarantine flags, and launches VelocityDM cleanly on **M1 / M2 / M3 / M4**.
+
+#### Option 2 — Manual `.dmg` Download
 
 1. Download **`VelocityDM-*-macOS-AppleSilicon.dmg`** from [GitHub Releases](https://github.com/BagusSedana/VelocityDM/releases/latest).
 2. Open the `.dmg` and drag **VelocityDM.app** into **Applications**.
-3. **First launch (ad-hoc signed open-source build):** if macOS Gatekeeper prompts on first open, right-click `VelocityDM.app` → **Open** → **Open**, or run once in Terminal:
-   ```bash
-   xattr -cr /Applications/VelocityDM.app
-   ```
-4. *(Optional)* VelocityDM automatically downloads standalone `yt-dlp` and `ffmpeg` into its app data folder on first media download — or you can pre-install via Homebrew (automatically detected from `/opt/homebrew/bin`):
-   ```bash
-   brew install ffmpeg yt-dlp
-   ```
+3. **First launch (ad-hoc signed open-source build):** Because browser downloads receive macOS `com.apple.quarantine`, **macOS 15 Sequoia / 26 Tahoe** displays *"VelocityDM" Not Opened* (Apple removed the old right-click → Open shortcut in macOS 15+). Allow it once using either method:
+   - **Fastest (Terminal, once):**
+     ```bash
+     xattr -cr /Applications/VelocityDM.app
+     ```
+   - **Without Terminal (macOS 15+ / 26):** Click **Done** → open **System Settings → Privacy & Security** → scroll to **Security** → click **Open Anyway** next to `"VelocityDM" was blocked...`. *(On macOS 14 Sonoma or earlier, right-click `VelocityDM.app` → **Open** → **Open** still works.)*
 
+*(Optional)* VelocityDM automatically downloads standalone `yt-dlp` and `ffmpeg` into its app data folder on first media download — or you can pre-install via Homebrew (automatically detected from `/opt/homebrew/bin`):
+```bash
+brew install ffmpeg yt-dlp
+```
 ---
 
 <a id="how-to-use"></a>
