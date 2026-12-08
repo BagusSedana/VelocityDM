@@ -104,11 +104,37 @@
   animation: segment-sheen 2.1s linear infinite;
 }
 
+@keyframes vdm-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.vdm-indeterminate-bar {
+  width: 42%;
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--accent) 30%,
+    #60a5fa 65%,
+    transparent 100%
+  );
+  animation: vdm-indeterminate 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .segment-receiving {
+  .segment-receiving,
+  .vdm-indeterminate-bar {
     animation: none;
     background-image: none;
     background-color: var(--accent);
+  }
+  .vdm-indeterminate-bar {
+    width: 100%;
+    transform: none;
   }
 }
 
