@@ -21,6 +21,7 @@ import {
   Link2,
   X,
   ListPlus,
+  LayoutGrid,
   CalendarClock,
   Settings,
   Gauge,
@@ -39,6 +40,7 @@ import { TaskTable } from "@/components/TaskTable";
 import { SegmentBar } from "@/components/SegmentBar";
 import { SecurityBadge } from "@/components/SecurityBadge";
 import { BatchModal } from "@/components/BatchModal";
+import { InstagramGridModal } from "@/components/InstagramGridModal";
 import { SchedulerModal } from "@/components/SchedulerModal";
 import { SettingsModal } from "@/components/SettingsModal";
 import { detectUrlSource } from "@/utils/url-detect";
@@ -116,6 +118,10 @@ export function MainWindow() {
   const [relinkOpen, setRelinkOpen] = useState(false);
   const [relinkBusy, setRelinkBusy] = useState(false);
   const [showBatch, setShowBatch] = useState(false);
+  const [showInstagramGrid, setShowInstagramGrid] = useState(false);
+  const [igGridInitialUrl, setIgGridInitialUrl] = useState<string | undefined>(
+    undefined,
+  );
   const [showScheduler, setShowScheduler] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const lastClipboardRef = useRef<string>("");
@@ -205,6 +211,11 @@ export function MainWindow() {
   const handleQuickDownload = async () => {
     const clean = quickUrl.trim();
     if (!clean || quickBusy) return;
+    if (detectedSource?.label === "Instagram Profile") {
+      setIgGridInitialUrl(clean);
+      setShowInstagramGrid(true);
+      return;
+    }
     setQuickBusy(true);
     clearError();
     try {
@@ -512,6 +523,25 @@ export function MainWindow() {
                 </button>
               );
             })}
+            {(detectedSource.label === "Instagram" ||
+              detectedSource.label === "Instagram Profile") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIgGridInitialUrl(quickUrl.trim() || undefined);
+                  setShowInstagramGrid(true);
+                }}
+                className="ml-1 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-semibold transition-colors hover:bg-[var(--bg-hover)]"
+                style={{
+                  backgroundColor: "var(--accent-soft)",
+                  borderColor: "var(--accent)",
+                  color: "var(--accent)",
+                }}
+              >
+                <LayoutGrid size={11} />
+                Open IG Grid
+              </button>
+            )}
           </div>
         )}
 
@@ -620,6 +650,19 @@ export function MainWindow() {
               icon={<ListPlus size={14} />}
               label="Batch"
               onClick={() => setShowBatch(true)}
+            />
+            <ToolbarButton
+              icon={<LayoutGrid size={14} />}
+              label="IG Grid"
+              onClick={() => {
+                setIgGridInitialUrl(
+                  detectedSource?.label === "Instagram" ||
+                    detectedSource?.label === "Instagram Profile"
+                    ? quickUrl.trim() || undefined
+                    : undefined,
+                );
+                setShowInstagramGrid(true);
+              }}
             />
             <ToolbarButton
               icon={<CalendarClock size={14} />}
@@ -1131,6 +1174,15 @@ export function MainWindow() {
       </footer>
 
       {showBatch && <BatchModal onClose={() => setShowBatch(false)} />}
+      {showInstagramGrid && (
+        <InstagramGridModal
+          initialUrl={igGridInitialUrl}
+          onClose={() => {
+            setShowInstagramGrid(false);
+            setIgGridInitialUrl(undefined);
+          }}
+        />
+      )}
       {showScheduler && <SchedulerModal onClose={() => setShowScheduler(false)} />}
       {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
     </div>
