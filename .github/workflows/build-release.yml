@@ -1,4 +1,4 @@
-name: Build & Release VelocityDM (Windows + macOS Apple Silicon M3 Pro)
+name: Build & Release VelocityDM (Windows + macOS Apple Silicon)
 
 on:
   push:
@@ -18,10 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon (M1/M2/M3 Pro)
+          - label: macOS Apple Silicon (M1/M2/M3/M4)
             os: macos-latest
             target: aarch64-apple-darwin
-            artifact_name: VelocityDM-macOS-AppleSilicon-M3
+            artifact_name: VelocityDM-macOS-AppleSilicon
           - label: Windows x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -53,20 +53,110 @@ jobs:
           npm --prefix extension run build
           cargo test --workspace
 
-      - name: Build macOS Apple Silicon .app + ad-hoc sign + .dmg
+      - name: Build macOS Apple Silicon .app + sign + .dmg
         if: runner.os == 'macOS' && github.event_name != 'pull_request'
         shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -euo pipefail
           VER=$(node -p "require('./package.json').version")
           npx tauri build --target aarch64-apple-darwin --bundles app
           mkdir -p dist-artifacts
           APP_PATH="target/aarch64-apple-darwin/release/bundle/macos/VelocityDM.app"
-          codesign --force --deep --sign - "$APP_PATH"
-          tar -czf "dist-artifacts/VelocityDM-${VER}-macOS-AppleSilicon.app.tar.gz" -C "target/aarch64-apple-darwin/release/bundle/macos" "VelocityDM.app"
+          DMG_PATH="dist-artifacts/VelocityDM-${VER}-macOS-AppleSilicon.dmg"
+          TAR_PATH="dist-artifacts/VelocityDM-${VER}-macOS-AppleSilicon.app.tar.gz"
+          NOTARIZED="false"
+
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "==> Signing VelocityDM.app with Apple Developer ID..."
+            KEYCHAIN_PATH="${RUNNER_TEMP}/velocitydm-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="${RUNNER_TEMP}/certificate.p12"
+            trap 'rm -f "$CERT_PATH"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
+
+            echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            codesign --force --options runtime --timestamp --deep --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              echo "==> Notarizing VelocityDM.app with Apple..."
+              APP_ZIP="${RUNNER_TEMP}/VelocityDM-notarize.zip"
+              ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
+              xcrun notarytool submit "$APP_ZIP" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait
+              xcrun stapler staple "$APP_PATH"
+              rm -f "$APP_ZIP"
+              NOTARIZED="true"
+            fi
+          else
+            echo "==> No Apple Developer secrets configured; applying ad-hoc signature..."
+            codesign --force --deep --sign - "$APP_PATH"
+          fi
+
+          tar -czf "$TAR_PATH" -C "target/aarch64-apple-darwin/release/bundle/macos" "VelocityDM.app"
+
+          rm -rf dmg-stage
           mkdir -p dmg-stage
-          cp -R "$APP_PATH" dmg-stage/
+          ditto "$APP_PATH" "dmg-stage/VelocityDM.app"
           ln -s /Applications dmg-stage/Applications
-          hdiutil create -volname "VelocityDM" -srcfolder dmg-stage -ov -format UDZO "dist-artifacts/VelocityDM-${VER}-macOS-AppleSilicon.dmg"
+
+          if [ "$NOTARIZED" != "true" ]; then
+            cat <<'EOF' > "dmg-stage/READ ME - macOS First Launch.txt"
+          VelocityDM — macOS First Launch Guide (macOS 15 Sequoia / 26 Tahoe)
+          ===================================================================
+
+          1. Drag "VelocityDM.app" into the "Applications" folder.
+
+          2. Because this free open-source build is ad-hoc signed (not Apple-notarized),
+             macOS 15+ (Sequoia / Tahoe) may show:
+             "VelocityDM" Not Opened — Apple could not verify "VelocityDM" is free of malware.
+
+          Allow it once using EITHER method below:
+
+          [Option A — Fastest, via Terminal]
+          Open Terminal and run:
+            xattr -cr /Applications/VelocityDM.app
+
+          [Option B — Without Terminal (macOS 15+ / 26)]
+          1. Click "Done" on the warning popup.
+          2. Open System Settings -> Privacy & Security.
+          3. Scroll down to "Security" and click "Open Anyway" next to VelocityDM.
+          4. Confirm with Touch ID or your Mac password.
+
+          [Recommended for future installs/updates — zero warning]
+          Open Terminal and run:
+            curl -fsSL https://raw.githubusercontent.com/BagusSedana/VelocityDM/main/scripts/install-macos.sh | bash
+          EOF
+          fi
+
+          hdiutil create -volname "VelocityDM" -srcfolder dmg-stage -ov -format UDZO "$DMG_PATH"
+
+          if [ "$NOTARIZED" = "true" ]; then
+            echo "==> Signing & notarizing .dmg..."
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
+            xcrun notarytool submit "$DMG_PATH" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+            xcrun stapler staple "$DMG_PATH"
+          fi
 
       - name: Build Windows x64 standalone .exe + NSIS/MSI installers
         if: runner.os == 'Windows' && github.event_name != 'pull_request'
@@ -113,9 +203,24 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### macOS Apple Silicon (M1 / M2 / M3 / M4)
+
+            **Recommended — 1-line install (zero Gatekeeper warning on macOS 15 Sequoia / 26 Tahoe):**
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/BagusSedana/VelocityDM/main/scripts/install-macos.sh | bash
+            ```
+
+            **Manual `.dmg` install:**
+            Open `VelocityDM-*-macOS-AppleSilicon.dmg` and drag `VelocityDM.app` into `Applications`.
+            Because this open-source build is ad-hoc signed (not Apple-notarized), macOS 15+ (Sequoia / Tahoe) may display **"VelocityDM" Not Opened**:
+            - **Fastest (Terminal, once):** `xattr -cr /Applications/VelocityDM.app`
+            - **Without Terminal (macOS 15+ / 26):** Click **Done** → open **System Settings → Privacy & Security** → scroll to **Security** → click **Open Anyway**.
+
+            ---
           files: |
-            release-artifacts/VelocityDM-macOS-AppleSilicon-M3/**/*.dmg
-            release-artifacts/VelocityDM-macOS-AppleSilicon-M3/**/*.tar.gz
+            release-artifacts/VelocityDM-macOS-AppleSilicon/**/*.dmg
+            release-artifacts/VelocityDM-macOS-AppleSilicon/**/*.tar.gz
             release-artifacts/VelocityDM-Windows-x64/**/*.exe
             release-artifacts/VelocityDM-Windows-x64/**/*.msi
             release-artifacts/VelocityDM-Browser-Extension-MV3.zip
