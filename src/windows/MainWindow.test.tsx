@@ -74,6 +74,29 @@ describe("MainWindow MP4 / MP3 format selector regressions", () => {
           return "About You The 1975";
         case "open_search_in_browser":
           return null;
+        case "inspect_instagram_grid":
+          return {
+            mode: "profile",
+            username: "studio_bali",
+            sourceUrl: "https://www.instagram.com/studio_bali/",
+            totalItems: 1,
+            notice: null,
+            items: [
+              {
+                id: "1001",
+                shortcode: "CAROUSEL1",
+                postUrl: "https://www.instagram.com/p/CAROUSEL1/",
+                downloadUrl: "https://www.instagram.com/p/CAROUSEL1/",
+                thumbnailUrl: "https://scontent.cdninstagram.com/thumb1.jpg",
+                thumbnailDataUrl: null,
+                kind: "carousel",
+                slideCount: 3,
+                caption: "Bali carousel",
+                suggestedFilename: "studio_bali_CAROUSEL1.jpg",
+                slides: [],
+              },
+            ],
+          };
         default:
           return null;
       }
@@ -144,6 +167,26 @@ describe("MainWindow MP4 / MP3 format selector regressions", () => {
         provider: "youtube",
         query: "About You The 1975",
       });
+    });
+  });
+
+  it("opens Instagram Grid modal automatically when downloading an Instagram profile URL", async () => {
+    const { getByPlaceholderText, getByText } = render(<MainWindow />);
+
+    const urlInput = await waitFor(() =>
+      getByPlaceholderText(/Paste any download link/i),
+    );
+    fireEvent.change(urlInput, {
+      target: { value: "https://www.instagram.com/studio_bali/" },
+    });
+
+    expect(getByText("Open IG Grid")).toBeTruthy();
+    fireEvent.click(getByText("Download"));
+
+    await waitFor(() => {
+      expect(getByText("Instagram Grid & Carousel Picker")).toBeTruthy();
+      expect(getByText("3 slides")).toBeTruthy();
+      expect(getByText("Bali carousel")).toBeTruthy();
     });
   });
 });
