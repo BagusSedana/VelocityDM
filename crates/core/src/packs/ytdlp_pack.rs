@@ -1510,6 +1510,332 @@ impl YtDlpPack {
             final_path: first_saved_path,
         })
     }
+
+    async fn fetch_pinterest_pin_media(
+        &self,
+        ytdlp_bin: Option<&Path>,
+        proxy_url: Option<&str>,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<PinterestPinMedia>, CoreError> {
+        let client = reqwest::Client::builder()
+            .user_agent(DEFAULT_USER_AGENT)
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| CoreError::Http(e.to_string()))?;
+
+        let mut req_builder = client
+            .get(url)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept-Encoding", "identity");
+
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("cookie") {
+                req_builder = req_builder.header("Cookie", v);
+            }
+        }
+
+        let mut resolved_url = url.to_string();
+        let direct_res = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(CoreError::Cancelled);
+                }
+                None
+            }
+            res = req_builder.send() => res.ok(),
+        };
+
+        if let Some(resp) = direct_res {
+            resolved_url = resp.url().to_string();
+            if resp.status().is_success() {
+                let text_res = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            return Err(CoreError::Cancelled);
+                        }
+                        None
+                    }
+                    t = resp.text() => t.ok(),
+                };
+                if let Some(html) = text_res {
+                    if let Some(parsed) = parse_pinterest_pin_html(&html, &resolved_url) {
+                        return Ok(Some(parsed));
+                    }
+                }
+            }
+        }
+
+        let Some(bin) = ytdlp_bin else {
+            return Ok(None);
+        };
+        let scratch_dir =
+            std::env::temp_dir().join(format!("vdm_pin_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&scratch_dir)?;
+        let _guard = TempDirGuard(scratch_dir.clone());
+
+        let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.current_dir(&scratch_dir);
+        cmd.args(["--write-pages", "--simulate", "--no-warnings"]);
+        if let Some(p) = proxy_url {
+            cmd.args(["--proxy", p]);
+        }
+        append_safe_headers(&mut cmd, headers);
+        cmd.arg("--")
+            .arg(&resolved_url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn()?;
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(CoreError::Cancelled);
+                }
+                let _ = child.wait().await;
+            }
+            _ = child.wait() => {}
+        }
+
+        if let Ok(entries) = std::fs::read_dir(&scratch_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !fname.ends_with(".dump") {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let dump_text = String::from_utf8_lossy(&bytes);
+                    if let Some(parsed) = parse_pinterest_pin_html(&dump_text, &resolved_url) {
+                        return Ok(Some(parsed));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn download_pinterest_media_items(
+        &self,
+        req: &DownloadRequest,
+        pin: &PinterestPinMedia,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<DownloadResult, CoreError> {
+        let parent_dir = req.target_path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent_dir)?;
+
+        if let Ok(md) = std::fs::metadata(&req.target_path) {
+            if md.len() == 0 {
+                let _ = std::fs::remove_file(&req.target_path);
+            }
+        }
+
+        let is_prov = is_provisional_media_filename(&req.target_path, &req.url);
+        let base_stem = if is_prov {
+            pin.title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|t| format!("{}_{}", t.trim(), pin.pin_id))
+                .unwrap_or_else(|| format!("pinterest_{}", pin.pin_id))
+        } else {
+            req.target_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("pinterest_pin")
+                .to_string()
+        };
+
+        let client = reqwest::Client::builder()
+            .user_agent(DEFAULT_USER_AGENT)
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|e| CoreError::Http(e.to_string()))?;
+
+        let count = pin.items.len();
+        let mut cumulative_bytes: u64 = 0;
+        let mut first_saved_path: Option<PathBuf> = None;
+        let mut meter = EmaSpeedMeter::new(0);
+        let mut last_emit = Instant::now();
+
+        for (idx, item) in pin.items.iter().enumerate() {
+            if *cancel_rx.borrow() {
+                return Err(CoreError::Cancelled);
+            }
+
+            let mut resp = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err(CoreError::Cancelled);
+                    }
+                    return Err(CoreError::Cancelled);
+                }
+                res = client
+                    .get(&item.url)
+                    .header("Referer", "https://www.pinterest.com/")
+                    .send() => res.map_err(|e| CoreError::Http(e.to_string()))?,
+            };
+
+            if !resp.status().is_success() {
+                if let Some(ref fb_url) = item.fallback_url {
+                    resp = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow() {
+                                return Err(CoreError::Cancelled);
+                            }
+                            return Err(CoreError::Cancelled);
+                        }
+                        res = client
+                            .get(fb_url)
+                            .header("Referer", "https://www.pinterest.com/")
+                            .send() => res.map_err(|e| CoreError::Http(e.to_string()))?,
+                    };
+                }
+            }
+
+            if !resp.status().is_success() {
+                return Err(CoreError::Http(format!(
+                    "Pinterest CDN returned HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+
+            let content_ext = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|ct| {
+                    let lower = ct.to_ascii_lowercase();
+                    if lower.contains("image/png") {
+                        "png"
+                    } else if lower.contains("image/gif") {
+                        "gif"
+                    } else if lower.contains("image/webp") {
+                        "webp"
+                    } else if lower.contains("image/jpeg") || lower.contains("image/jpg") {
+                        "jpg"
+                    } else if lower.contains("video/mp4") {
+                        "mp4"
+                    } else if lower.contains("video/webm") {
+                        "webm"
+                    } else {
+                        item.ext
+                    }
+                })
+                .unwrap_or(item.ext);
+
+            let desired_name = if count == 1 {
+                sanitize_media_title(&base_stem, content_ext)
+            } else {
+                sanitize_media_title(&format!("{base_stem}_{:02}", idx + 1), content_ext)
+            };
+            let dest_path =
+                resolve_and_reserve_path(parent_dir, &desired_name, ConflictPolicy::AutoRename)?;
+
+            let item_len = resp.content_length();
+            let est_total = if count == 1 { item_len } else { None };
+            let mut file = tokio::fs::File::create(&dest_path).await?;
+            let mut stream = resp.bytes_stream();
+
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            drop(file);
+                            let _ = std::fs::remove_file(&dest_path);
+                            return Err(CoreError::Cancelled);
+                        }
+                        continue;
+                    }
+                    c = stream.next() => c,
+                };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
+                let chunk = chunk_res.map_err(|e| CoreError::Http(e.to_string()))?;
+
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            drop(file);
+                            let _ = std::fs::remove_file(&dest_path);
+                            return Err(CoreError::Cancelled);
+                        }
+                    }
+                    _ = req.speed_limiter.acquire(chunk.len()) => {}
+                }
+
+                file.write_all(&chunk).await?;
+                cumulative_bytes += chunk.len() as u64;
+
+                if last_emit.elapsed() >= Duration::from_millis(150) {
+                    let (speed_bps, eta_seconds) = meter.sample(cumulative_bytes, est_total);
+                    (req.on_progress)(ProgressReport {
+                        downloaded_bytes: cumulative_bytes,
+                        total_size: est_total,
+                        speed_bps,
+                        eta_seconds,
+                        supports_range: false,
+                        segments: vec![],
+                    });
+                    last_emit = Instant::now();
+                }
+            }
+            file.flush().await?;
+            if first_saved_path.is_none() {
+                first_saved_path = Some(dest_path);
+            }
+        }
+
+        if cumulative_bytes == 0 {
+            return Err(CoreError::Other(
+                "Pinterest pin download produced 0 bytes".to_string(),
+            ));
+        }
+
+        (req.on_progress)(ProgressReport {
+            downloaded_bytes: cumulative_bytes,
+            total_size: Some(cumulative_bytes),
+            speed_bps: 0,
+            eta_seconds: Some(0),
+            supports_range: false,
+            segments: vec![],
+        });
+
+        Ok(DownloadResult {
+            total_bytes: cumulative_bytes,
+            supports_range: false,
+            etag: None,
+            last_modified: None,
+            final_path: first_saved_path,
+        })
+    }
 }
 
 fn is_real_ytdlp_binary(path: &Path) -> bool {
@@ -1570,9 +1896,10 @@ impl DownloadPack for YtDlpPack {
             return false;
         };
         let lower_host = host.to_ascii_lowercase();
-        MEDIA_SITE_HOSTS
-            .iter()
-            .any(|h| lower_host == *h || lower_host.ends_with(&format!(".{h}")))
+        is_pinterest_host(&lower_host)
+            || MEDIA_SITE_HOSTS
+                .iter()
+                .any(|h| lower_host == *h || lower_host.ends_with(&format!(".{h}")))
     }
 
     async fn probe(
@@ -1621,6 +1948,44 @@ impl DownloadPack for YtDlpPack {
                         etag: None,
                         last_modified: None,
                         content_type: Some("image/jpeg".to_string()),
+                    });
+                }
+            }
+            if is_pinterest_url(url) {
+                let (_tx, mut rx) = tokio::sync::watch::channel(false);
+                if let Ok(Some(pin_media)) = self
+                    .fetch_pinterest_pin_media(
+                        Some(&bin),
+                        proxy_url.as_deref(),
+                        url,
+                        headers,
+                        &mut rx,
+                    )
+                    .await
+                {
+                    let first_ext = pin_media.items.first().map(|i| i.ext).unwrap_or("jpg");
+                    let stem = pin_media
+                        .title
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("pinterest_{}", pin_media.pin_id));
+                    let ctype = match first_ext {
+                        "mp4" => "video/mp4",
+                        "png" => "image/png",
+                        "gif" => "image/gif",
+                        "webp" => "image/webp",
+                        _ => "image/jpeg",
+                    };
+                    return Ok(RemoteFile {
+                        url: url.to_string(),
+                        final_url: pin_media.canonical_url,
+                        filename: sanitize_media_title(&stem, first_ext),
+                        file_size: None,
+                        supports_range: false,
+                        etag: None,
+                        last_modified: None,
+                        content_type: Some(ctype.to_string()),
                     });
                 }
             }
@@ -1700,6 +2065,41 @@ impl DownloadPack for YtDlpPack {
                         .await;
                 }
                 ig_fallback_post = Some(post);
+            }
+        }
+
+        // Pinterest unified handler: supports Video Pins, full-res Photo/GIF Pins, Story/Idea Pins & pin.it shortlinks
+        let mut effective_url = req.url.clone();
+        let mut pin_fallback_media: Option<PinterestPinMedia> = None;
+        if is_pinterest_url(&req.url) && is_real_ytdlp_binary(&bin) {
+            if let Ok(Some(pin_media)) = self
+                .fetch_pinterest_pin_media(
+                    Some(&bin),
+                    proxy_url.as_deref(),
+                    &req.url,
+                    &req.headers,
+                    &mut cancel_rx,
+                )
+                .await
+            {
+                if !pin_media.canonical_url.is_empty() {
+                    effective_url = pin_media.canonical_url.clone();
+                }
+                let has_video = pin_media.items.iter().any(|i| i.is_video);
+                if matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a) {
+                    if !has_video {
+                        return Err(CoreError::Other(
+                            "This Pinterest pin contains only images (no audio track to convert to MP3/M4A). Select Auto or Best MP4 to download the full-resolution image."
+                                .to_string(),
+                        ));
+                    }
+                } else if !has_video || pin_media.items.len() > 1 {
+                    return self
+                        .download_pinterest_media_items(&req, &pin_media, &mut cancel_rx)
+                        .await;
+                } else {
+                    pin_fallback_media = Some(pin_media);
+                }
             }
         }
 
@@ -1827,7 +2227,7 @@ impl DownloadPack for YtDlpPack {
         cmd.arg("-o")
             .arg(&escaped_out)
             .arg("--")
-            .arg(&req.url)
+            .arg(&effective_url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -1934,6 +2334,38 @@ impl DownloadPack for YtDlpPack {
                 return self
                     .download_instagram_feed_items(&req, post, &mut cancel_rx)
                     .await;
+            }
+            if let Some(ref pin_media) = pin_fallback_media {
+                if !matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a) {
+                    return self
+                        .download_pinterest_media_items(&req, pin_media, &mut cancel_rx)
+                        .await;
+                }
+            }
+            if is_pinterest_url(&req.url)
+                && (stderr_text.contains("No video formats found")
+                    || stderr_text.contains("Unsupported URL"))
+            {
+                if matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a) {
+                    return Err(CoreError::Other(
+                        "This Pinterest pin contains only images (no audio track to convert to MP3/M4A). Select Auto or Best MP4 to download the full-resolution image."
+                            .to_string(),
+                    ));
+                }
+                if let Ok(Some(pin_media)) = self
+                    .fetch_pinterest_pin_media(
+                        Some(&bin),
+                        proxy_url.as_deref(),
+                        &req.url,
+                        &req.headers,
+                        &mut cancel_rx,
+                    )
+                    .await
+                {
+                    return self
+                        .download_pinterest_media_items(&req, &pin_media, &mut cancel_rx)
+                        .await;
+                }
             }
             if is_instagram_url(&req.url) && stderr_text.contains("There is no video in this post") {
                 if matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a) {
@@ -2093,4 +2525,213 @@ pub fn parse_ytdlp_percent(line: &str) -> Option<f64> {
     let before = line[..pct_idx].trim();
     let num_str = before.split_whitespace().last()?;
     num_str.parse::<f64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinterest_host_and_pack_matching() {
+        assert!(is_pinterest_url("https://www.pinterest.com/pin/123456789/"));
+        assert!(is_pinterest_url("https://id.pinterest.com/pin/123456789/"));
+        assert!(is_pinterest_url("https://www.pinterest.co.uk/pin/123456789/"));
+        assert!(is_pinterest_url("https://pinterest.com.au/pin/123456789/"));
+        assert!(is_pinterest_url("https://pinterest.jp/pin/123456789/"));
+        assert!(is_pinterest_url("https://pin.it/3AbCdEfGh"));
+        assert!(!is_pinterest_url(
+            "https://i.pinimg.com/originals/ab/cd/ef/abcdef.jpg"
+        ));
+        assert!(!is_pinterest_url("https://evilpinterest.com/pin/123"));
+        assert!(!is_pinterest_url("https://pinterest.evil.com/pin/123"));
+
+        let pack = YtDlpPack::new(None);
+        assert!(pack.matches("https://id.pinterest.com/pin/987654321/"));
+        assert!(pack.matches("https://pin.it/3AbCdEfGh"));
+        assert!(!pack.matches("https://i.pinimg.com/originals/ab/cd/ef/abcdef.jpg"));
+
+        assert_eq!(
+            derive_provisional_media_stem(
+                "https://www.pinterest.com/pin/987654321/sent/?invite_code=1"
+            ),
+            "pinterest_987654321"
+        );
+        assert_eq!(
+            derive_provisional_media_stem("https://www.pinterest.com/pin/cool-art--555444333/"),
+            "pinterest_555444333"
+        );
+        assert_eq!(
+            derive_provisional_media_stem("https://pin.it/3AbCdEfGh"),
+            "pinterest_3AbCdEfGh"
+        );
+    }
+
+    #[test]
+    fn pinterest_originals_upgrade() {
+        assert_eq!(
+            upgrade_pinimg_to_originals("https://i.pinimg.com/736x/ab/cd/ef/pic.jpg").as_deref(),
+            Some("https://i.pinimg.com/originals/ab/cd/ef/pic.jpg")
+        );
+        assert_eq!(
+            upgrade_pinimg_to_originals("https://i.pinimg.com/236x/11/22/33/pic.png").as_deref(),
+            Some("https://i.pinimg.com/originals/11/22/33/pic.png")
+        );
+        assert_eq!(
+            upgrade_pinimg_to_originals("https://i.pinimg.com/originals/ab/cd/ef/pic.jpg"),
+            None
+        );
+        assert_eq!(
+            upgrade_pinimg_to_originals("https://i.pinimg.com/avatars/user.jpg"),
+            None
+        );
+    }
+
+    #[test]
+    fn pinterest_html_prefers_target_pin_over_related_pins() {
+        let html = r#"
+        <html><head>
+        <meta property="og:title" content="Fallback Title">
+        <script id="__PWS_INITIAL_PROPS__" type="application/json">
+        {
+          "initialReduxState": {
+            "pins": {
+              "999999": {
+                "id": "999999",
+                "grid_title": "Unrelated Pin",
+                "images": { "orig": { "url": "https://i.pinimg.com/originals/00/11/22/related.jpg" } }
+              },
+              "123456": {
+                "id": "123456",
+                "grid_title": "Minimalist Desk",
+                "images": { "orig": { "url": "https://i.pinimg.com/originals/aa/bb/cc/target.png" } }
+              }
+            }
+          }
+        }
+        </script>
+        </head></html>
+        "#;
+
+        let parsed = parse_pinterest_pin_html(html, "https://id.pinterest.com/pin/123456/")
+            .expect("should extract target pin");
+        assert_eq!(parsed.pin_id, "123456");
+        assert_eq!(parsed.canonical_url, "https://www.pinterest.com/pin/123456/");
+        assert_eq!(parsed.title.as_deref(), Some("Minimalist Desk"));
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(
+            parsed.items[0].url,
+            "https://i.pinimg.com/originals/aa/bb/cc/target.png"
+        );
+        assert_eq!(parsed.items[0].ext, "png");
+        assert!(!parsed.items[0].is_video);
+    }
+
+    #[test]
+    fn pinterest_html_extracts_video_and_story_pins() {
+        let video_html = r#"
+        <html><head>
+        <script data-relay-response="true" type="application/json">
+        {
+          "response": {
+            "data": {
+              "v3GetPinQuery": {
+                "data": {
+                  "entityId": "777888",
+                  "title": "Motion Reel",
+                  "videos": {
+                    "video_list": {
+                      "V_HLSV4": { "url": "https://v1.pinimg.com/videos/iht/hls/a/b/c.m3u8" },
+                      "V_720P": { "url": "https://v1.pinimg.com/videos/mc/720p/aa/bb/clip.mp4" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        </script>
+        </head></html>
+        "#;
+
+        let video = parse_pinterest_pin_html(video_html, "https://www.pinterest.com/pin/777888/")
+            .expect("should extract video pin");
+        assert_eq!(video.items.len(), 1);
+        assert!(video.items[0].is_video);
+        assert_eq!(video.items[0].ext, "mp4");
+        assert_eq!(
+            video.items[0].url,
+            "https://v1.pinimg.com/videos/mc/720p/aa/bb/clip.mp4"
+        );
+
+        let story_html = r#"
+        <html><head>
+        <script data-relay-response="true" type="application/json">
+        {
+          "pin": {
+            "id": "555666",
+            "title": "Recipe Steps",
+            "story_pin_data": {
+              "pages": [
+                {
+                  "blocks": [
+                    { "video": { "video_list": { "V_720P": { "url": "https://v1.pinimg.com/videos/mc/720p/1/2/step1.mp4" } } } }
+                  ]
+                },
+                {
+                  "blocks": [
+                    { "image": { "images": { "originals": { "url": "https://i.pinimg.com/originals/1/2/step2.jpg" } } } }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        </script>
+        </head></html>
+        "#;
+
+        let story = parse_pinterest_pin_html(story_html, "https://www.pinterest.com/pin/555666/")
+            .expect("should extract story pin");
+        assert_eq!(story.items.len(), 2);
+        assert!(story.items[0].is_video);
+        assert!(!story.items[1].is_video);
+        assert_eq!(story.items[1].ext, "jpg");
+    }
+
+    #[test]
+    fn pinterest_html_extracts_json_ld_and_og_image_fallback() {
+        let ld_html = r#"
+        <html><head>
+        <script type="application/ld+json">
+        {
+          "@type": "VideoObject",
+          "name": "Sunset Timelapse",
+          "contentUrl": "https://v1.pinimg.com/videos/mc/720p/x/y/sunset.mp4"
+        }
+        </script>
+        </head></html>
+        "#;
+        let ld = parse_pinterest_pin_html(ld_html, "https://www.pinterest.com/pin/333222/")
+            .expect("should parse JSON-LD video");
+        assert_eq!(ld.title.as_deref(), Some("Sunset Timelapse"));
+        assert!(ld.items[0].is_video);
+
+        let og_html = r#"
+        <html><head>
+        <meta content="Cozy Studio" property="og:title">
+        <meta content="https://i.pinimg.com/736x/aa/bb/cc/photo.jpg" property="og:image">
+        </head></html>
+        "#;
+        let og = parse_pinterest_pin_html(og_html, "https://www.pinterest.com/pin/444111/")
+            .expect("should parse og:image fallback");
+        assert_eq!(og.title.as_deref(), Some("Cozy Studio"));
+        assert_eq!(
+            og.items[0].url,
+            "https://i.pinimg.com/originals/aa/bb/cc/photo.jpg"
+        );
+        assert_eq!(
+            og.items[0].fallback_url.as_deref(),
+            Some("https://i.pinimg.com/736x/aa/bb/cc/photo.jpg")
+        );
+    }
 }
