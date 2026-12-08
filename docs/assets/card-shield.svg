@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="260" height="68" viewBox="0 0 260 68" fill="none">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="260" y2="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0d1522"/>
+      <stop offset="100%" stop-color="#0c1118"/>
+    </linearGradient>
+    <linearGradient id="stroke2" x1="0" y1="0" x2="260" y2="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#1e293b" stop-opacity="0.8"/>
+    </linearGradient>
+    <radialGradient id="glow2" cx="32" cy="34" r="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="258.5" height="66.5" rx="11" fill="url(#bg2)" stroke="url(#stroke2)" stroke-width="1.2"/>
+  <circle cx="32" cy="34" r="34" fill="url(#glow2)"/>
+  <circle cx="32" cy="34" r="17" fill="#0e1e36" stroke="#3b82f6" stroke-opacity="0.55" stroke-width="1.2"/>
+  <path d="M32 23.5L23.5 27V33.5C23.5 38.8 27.1 43.6 32 45C36.9 43.6 40.5 38.8 40.5 33.5V27L32 23.5Z" stroke="#60a5fa" stroke-width="1.8" fill="#1d4ed8" fill-opacity="0.25"/>
+  <path d="M28.5 34.2L30.9 36.6L35.8 31.4" stroke="#93c5fd" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="61" y="27" fill="#93c5fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" letter-spacing="1.2">3-LAYER PROTECTION</text>
+  <text x="61" y="47" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700">Security Shield (&lt;2ms)</text>
+</svg>
