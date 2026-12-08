@@ -33,6 +33,7 @@ import {
   ShieldAlert,
   RefreshCw,
   ExternalLink,
+  Loader2,
 } from "lucide-react";
 import type { MediaFormat } from "@protocol/index";
 import { useEngineStore } from "@/stores/useEngineStore";
@@ -360,6 +361,245 @@ export function MainWindow() {
   };
 
   const limitBps = settings?.speedLimitBps ?? 0;
+  const toolchainState = useEngineStore((s) => s.toolchain);
+  const showCenteredComposer = tasks.length === 0;
+
+  const quickDownloadComposer = (
+    <>
+      <div className="flex items-center gap-2">
+        <div
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border px-3 py-1.5 transition-colors focus-within:border-[var(--accent)]"
+          style={{
+            backgroundColor: "var(--bg-canvas)",
+            borderColor: "var(--border-strong)",
+          }}
+        >
+          <Download size={15} className="shrink-0" style={{ color: "var(--accent)" }} />
+          <input
+            ref={quickInputRef}
+            type="url"
+            value={quickUrl}
+            onChange={(e) => setQuickUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleQuickDownload();
+            }}
+            placeholder="Paste any download link (YouTube, Instagram, Pinterest, Google Drive, SoundCloud, HLS .m3u8)..."
+            className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-[var(--text-muted)]"
+          />
+          {detectedSource && (
+            <span
+              className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
+              style={{
+                backgroundColor:
+                  detectedSource.kind === "drm_unsupported"
+                    ? "var(--crimson-soft)"
+                    : "var(--accent-soft)",
+                color:
+                  detectedSource.kind === "drm_unsupported"
+                    ? "var(--crimson)"
+                    : "var(--accent)",
+              }}
+            >
+              {detectedSource.label}
+            </span>
+          )}
+          {quickUrl && (
+            <button
+              type="button"
+              onClick={() => setQuickUrl("")}
+              className="rounded p-0.5 opacity-60 hover:opacity-100"
+              title="Clear link"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+
+        {/* Inline Video / Audio Format Selector (always selectable for empty or media links) */}
+        <select
+          aria-label="Output format"
+          value={effectiveQuickFormat}
+          disabled={isNonMediaLink}
+          onChange={(e) => setQuickFormat(e.target.value as MediaFormat)}
+          title={
+            isNonMediaLink
+              ? "Direct & Google Drive links always preserve their original file format"
+              : "Choose MP4 video or MP3/M4A audio format for YouTube, SoundCloud, TikTok & media links"
+          }
+          className="h-[34px] rounded-lg border px-2.5 text-[12.5px] outline-none disabled:opacity-50"
+          style={{
+            backgroundColor: "var(--bg-canvas)",
+            borderColor:
+              !isNonMediaLink && quickFormat !== "auto"
+                ? "var(--accent)"
+                : "var(--border-strong)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <option value="auto">
+            {isNonMediaLink ? "Original file" : "Auto format"}
+          </option>
+          <option value="videoBest">Video Best (MP4)</option>
+          <option value="video1080p">Video 1080p (MP4)</option>
+          <option value="video720p">Video 720p (MP4)</option>
+          <option value="audioMp3">Audio MP3 (320k)</option>
+          <option value="audioM4a">Audio M4A</option>
+        </select>
+
+        <button
+          type="button"
+          disabled={
+            quickBusy ||
+            !quickUrl.trim() ||
+            detectedSource?.kind === "drm_unsupported"
+          }
+          onClick={() => void handleQuickDownload()}
+          className="inline-flex h-[34px] items-center gap-1.5 rounded-lg px-4 text-[12.5px] font-semibold text-white transition-opacity hover:opacity-95 disabled:opacity-40"
+          style={{ backgroundColor: "var(--accent)" }}
+        >
+          {quickBusy ? (
+            <Loader2 size={14} className="animate-spin" />
+          ) : (
+            <Download size={14} />
+          )}
+          {quickBusy ? "Starting..." : "Download"}
+        </button>
+
+        <button
+          type="button"
+          onClick={() =>
+            void openFileInfoWindow(
+              quickUrl.trim() || undefined,
+              effectiveQuickFormat,
+            )
+          }
+          title="Open full Download File Info dialog (choose folder, connections & queue)"
+          className="inline-flex h-[34px] items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
+          style={{
+            backgroundColor: "var(--bg-canvas)",
+            borderColor: "var(--border-strong)",
+          }}
+        >
+          <SlidersHorizontal size={13} />
+          Details
+        </button>
+      </div>
+
+      {/* 1-Click MP4 / MP3 Quick Picker Pill Bar when a Media Link is Pasted */}
+      {detectedSource?.kind === "media" && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px]">
+          <span className="font-medium text-[var(--text-secondary)]">
+            {detectedSource.label} format:
+          </span>
+          {(
+            [
+              ["videoBest", "Best MP4"],
+              ["video1080p", "1080p MP4"],
+              ["video720p", "720p MP4"],
+              ["audioMp3", "Audio MP3"],
+              ["audioM4a", "Audio M4A"],
+              ["auto", "Auto"],
+            ] as const
+          ).map(([fmt, label]) => {
+            const active = quickFormat === fmt;
+            return (
+              <button
+                key={fmt}
+                type="button"
+                onClick={() => setQuickFormat(fmt)}
+                className="rounded-full border px-2.5 py-0.5 font-medium transition-colors"
+                style={{
+                  backgroundColor: active
+                    ? "var(--accent)"
+                    : "var(--bg-canvas)",
+                  borderColor: active
+                    ? "var(--accent)"
+                    : "var(--border-strong)",
+                  color: active ? "#ffffff" : "var(--text-secondary)",
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
+          {(detectedSource.label === "Instagram" ||
+            detectedSource.label === "Instagram Profile") && (
+            <button
+              type="button"
+              onClick={() => {
+                setIgGridInitialUrl(quickUrl.trim() || undefined);
+                setShowInstagramGrid(true);
+              }}
+              className="ml-1 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-semibold transition-colors hover:bg-[var(--bg-hover)]"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                borderColor: "var(--accent)",
+                color: "var(--accent)",
+              }}
+            >
+              <LayoutGrid size={11} />
+              Open IG Grid
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Spotify DRM Helper Strip: opens public title search on YouTube or SoundCloud in browser */}
+      {detectedSource?.kind === "drm_unsupported" && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+          <span className="text-[var(--text-secondary)]">
+            Spotify audio is DRM-protected and cannot be downloaded directly. Find the public track in your browser, then paste its YouTube or SoundCloud link here:
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={spotifySearchBusy}
+              onClick={async () => {
+                setSpotifySearchBusy(true);
+                clearError();
+                try {
+                  await searchSpotifyInBrowser(quickUrl.trim(), "youtube");
+                } finally {
+                  setSpotifySearchBusy(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--bg-canvas)",
+                borderColor: "var(--accent)",
+                color: "var(--accent)",
+              }}
+            >
+              <ExternalLink size={11} />
+              {spotifySearchBusy ? "Opening..." : "Search on YouTube"}
+            </button>
+            <button
+              type="button"
+              disabled={spotifySearchBusy}
+              onClick={async () => {
+                setSpotifySearchBusy(true);
+                clearError();
+                try {
+                  await searchSpotifyInBrowser(quickUrl.trim(), "soundcloud");
+                } finally {
+                  setSpotifySearchBusy(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--bg-canvas)",
+                borderColor: "var(--border-strong)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <ExternalLink size={11} />
+              Search on SoundCloud
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
 
   return (
     <div className="flex h-screen flex-col" style={{ backgroundColor: "var(--bg-canvas)" }}>
@@ -371,237 +611,10 @@ export function MainWindow() {
           borderColor: "var(--border-subtle)",
         }}
       >
-        <div className="flex items-center gap-2">
-          <div
-            className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border px-3 py-1.5 transition-colors focus-within:border-[var(--accent)]"
-            style={{
-              backgroundColor: "var(--bg-canvas)",
-              borderColor: "var(--border-strong)",
-            }}
-          >
-            <Download size={15} className="shrink-0" style={{ color: "var(--accent)" }} />
-            <input
-              ref={quickInputRef}
-              type="url"
-              value={quickUrl}
-              onChange={(e) => setQuickUrl(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleQuickDownload();
-              }}
-              placeholder="Paste any download link (Direct file, Google Drive, YouTube, SoundCloud, HLS .m3u8)..."
-              className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-[var(--text-muted)]"
-            />
-            {detectedSource && (
-              <span
-                className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                style={{
-                  backgroundColor:
-                    detectedSource.kind === "drm_unsupported"
-                      ? "var(--crimson-soft)"
-                      : "var(--accent-soft)",
-                  color:
-                    detectedSource.kind === "drm_unsupported"
-                      ? "var(--crimson)"
-                      : "var(--accent)",
-                }}
-              >
-                {detectedSource.label}
-              </span>
-            )}
-            {quickUrl && (
-              <button
-                type="button"
-                onClick={() => setQuickUrl("")}
-                className="rounded p-0.5 opacity-60 hover:opacity-100"
-                title="Clear link"
-              >
-                <X size={13} />
-              </button>
-            )}
-          </div>
-
-          {/* Inline Video / Audio Format Selector (always selectable for empty or media links) */}
-          <select
-            aria-label="Output format"
-            value={effectiveQuickFormat}
-            disabled={isNonMediaLink}
-            onChange={(e) => setQuickFormat(e.target.value as MediaFormat)}
-            title={
-              isNonMediaLink
-                ? "Direct & Google Drive links always preserve their original file format"
-                : "Choose MP4 video or MP3/M4A audio format for YouTube, SoundCloud, TikTok & media links"
-            }
-            className="h-[34px] rounded-lg border px-2.5 text-[12.5px] outline-none disabled:opacity-50"
-            style={{
-              backgroundColor: "var(--bg-canvas)",
-              borderColor:
-                !isNonMediaLink && quickFormat !== "auto"
-                  ? "var(--accent)"
-                  : "var(--border-strong)",
-              color: "var(--text-primary)",
-            }}
-          >
-            <option value="auto">
-              {isNonMediaLink ? "Original file" : "Auto format"}
-            </option>
-            <option value="videoBest">Video Best (MP4)</option>
-            <option value="video1080p">Video 1080p (MP4)</option>
-            <option value="video720p">Video 720p (MP4)</option>
-            <option value="audioMp3">Audio MP3 (320k)</option>
-            <option value="audioM4a">Audio M4A</option>
-          </select>
-
-          <button
-            type="button"
-            disabled={
-              quickBusy ||
-              !quickUrl.trim() ||
-              detectedSource?.kind === "drm_unsupported"
-            }
-            onClick={() => void handleQuickDownload()}
-            className="inline-flex h-[34px] items-center gap-1.5 rounded-lg px-4 text-[12.5px] font-semibold text-white transition-opacity hover:opacity-95 disabled:opacity-40"
-            style={{ backgroundColor: "var(--accent)" }}
-          >
-            <Download size={14} />
-            {quickBusy ? "Adding..." : "Download"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              void openFileInfoWindow(
-                quickUrl.trim() || undefined,
-                effectiveQuickFormat,
-              )
-            }
-            title="Open full Download File Info dialog (choose folder, connections & queue)"
-            className="inline-flex h-[34px] items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
-            style={{
-              backgroundColor: "var(--bg-canvas)",
-              borderColor: "var(--border-strong)",
-            }}
-          >
-            <SlidersHorizontal size={13} />
-            Details
-          </button>
-        </div>
-
-        {/* 1-Click MP4 / MP3 Quick Picker Pill Bar when a Media Link is Pasted */}
-        {detectedSource?.kind === "media" && (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px]">
-            <span className="font-medium text-[var(--text-secondary)]">
-              {detectedSource.label} format:
-            </span>
-            {(
-              [
-                ["videoBest", "Best MP4"],
-                ["video1080p", "1080p MP4"],
-                ["video720p", "720p MP4"],
-                ["audioMp3", "Audio MP3"],
-                ["audioM4a", "Audio M4A"],
-                ["auto", "Auto"],
-              ] as const
-            ).map(([fmt, label]) => {
-              const active = quickFormat === fmt;
-              return (
-                <button
-                  key={fmt}
-                  type="button"
-                  onClick={() => setQuickFormat(fmt)}
-                  className="rounded-full border px-2.5 py-0.5 font-medium transition-colors"
-                  style={{
-                    backgroundColor: active
-                      ? "var(--accent)"
-                      : "var(--bg-canvas)",
-                    borderColor: active
-                      ? "var(--accent)"
-                      : "var(--border-strong)",
-                    color: active ? "#ffffff" : "var(--text-secondary)",
-                  }}
-                >
-                  {label}
-                </button>
-              );
-            })}
-            {(detectedSource.label === "Instagram" ||
-              detectedSource.label === "Instagram Profile") && (
-              <button
-                type="button"
-                onClick={() => {
-                  setIgGridInitialUrl(quickUrl.trim() || undefined);
-                  setShowInstagramGrid(true);
-                }}
-                className="ml-1 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-semibold transition-colors hover:bg-[var(--bg-hover)]"
-                style={{
-                  backgroundColor: "var(--accent-soft)",
-                  borderColor: "var(--accent)",
-                  color: "var(--accent)",
-                }}
-              >
-                <LayoutGrid size={11} />
-                Open IG Grid
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Spotify DRM Helper Strip: opens public title search on YouTube or SoundCloud in browser */}
-        {detectedSource?.kind === "drm_unsupported" && (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
-            <span className="text-[var(--text-secondary)]">
-              Spotify audio is DRM-protected and cannot be downloaded directly. Find the public track in your browser, then paste its YouTube or SoundCloud link here:
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={spotifySearchBusy}
-                onClick={async () => {
-                  setSpotifySearchBusy(true);
-                  clearError();
-                  try {
-                    await searchSpotifyInBrowser(quickUrl.trim(), "youtube");
-                  } finally {
-                    setSpotifySearchBusy(false);
-                  }
-                }}
-                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                style={{
-                  backgroundColor: "var(--bg-canvas)",
-                  borderColor: "var(--accent)",
-                  color: "var(--accent)",
-                }}
-              >
-                <ExternalLink size={11} />
-                {spotifySearchBusy ? "Opening..." : "Search on YouTube"}
-              </button>
-              <button
-                type="button"
-                disabled={spotifySearchBusy}
-                onClick={async () => {
-                  setSpotifySearchBusy(true);
-                  clearError();
-                  try {
-                    await searchSpotifyInBrowser(quickUrl.trim(), "soundcloud");
-                  } finally {
-                    setSpotifySearchBusy(false);
-                  }
-                }}
-                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                style={{
-                  backgroundColor: "var(--bg-canvas)",
-                  borderColor: "var(--border-strong)",
-                  color: "var(--text-primary)",
-                }}
-              >
-                <ExternalLink size={11} />
-                Search on SoundCloud
-              </button>
-            </div>
-          </div>
-        )}
+        {!showCenteredComposer && quickDownloadComposer}
 
         {/* Clean Secondary Action Strip */}
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+        <div className={showCenteredComposer ? "flex flex-wrap items-center justify-between gap-2" : "mt-2 flex flex-wrap items-center justify-between gap-2"}>
           <div className="flex items-center gap-1">
             <ToolbarButton
               icon={<Play size={14} />}
@@ -892,48 +905,91 @@ export function MainWindow() {
         {/* Right Pane: Task Table + Live Segment & Security Shield Inspector */}
         <main className="flex min-w-0 flex-1 flex-col">
           {filteredTasks.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-              <div
-                className="flex h-12 w-12 items-center justify-center rounded-xl border"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  borderColor: "var(--border-subtle)",
-                }}
-              >
-                <FolderDown size={22} style={{ color: "var(--accent)" }} />
-              </div>
-              <div className="max-w-md">
-                <p className="text-[14.5px] font-semibold">
-                  {tasks.length === 0
-                    ? "Ready for high-speed downloads"
-                    : "No downloads match this filter"}
-                </p>
-                <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
-                  {tasks.length === 0
-                    ? "Paste any Direct URL, Google Drive share link, YouTube video/MP3, SoundCloud track, or HLS stream in the bar above."
-                    : "Clear the search filter or switch to another category or queue."}
-                </p>
-              </div>
-              {tasks.length === 0 && (
-                <div className="mt-1 flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => quickInputRef.current?.focus()}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white"
-                    style={{ backgroundColor: "var(--accent)" }}
+            <div className="flex flex-1 flex-col items-center justify-center p-6">
+              {tasks.length === 0 ? (
+                <div
+                  className="w-full max-w-3xl rounded-2xl border p-6 shadow-xl"
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    borderColor: "var(--border-strong)",
+                  }}
+                >
+                  <div className="mb-4 flex flex-col items-center text-center">
+                    <div
+                      className="mb-2.5 flex h-12 w-12 items-center justify-center rounded-xl border"
+                      style={{
+                        backgroundColor: "var(--accent-soft)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    >
+                      <FolderDown size={22} style={{ color: "var(--accent)" }} />
+                    </div>
+                    <p className="text-[16px] font-semibold">
+                      Ready for high-speed downloads
+                    </p>
+                    <p className="mt-1 max-w-lg text-[12.5px] text-[var(--text-secondary)]">
+                      Paste any link right here — YouTube, Instagram, Pinterest, Google Drive, TikTok, SoundCloud, HLS .m3u8, or direct files.
+                    </p>
+                  </div>
+
+                  {quickDownloadComposer}
+
+                  <div
+                    className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3.5"
+                    style={{ borderColor: "var(--border-subtle)" }}
                   >
-                    <Download size={14} />
-                    Paste link above
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowBatch(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-1.5 text-[12.5px] font-medium hover:bg-[var(--bg-hover)]"
-                    style={{ borderColor: "var(--border-strong)" }}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIgGridInitialUrl(
+                            detectedSource?.label === "Instagram" ||
+                              detectedSource?.label === "Instagram Profile"
+                              ? quickUrl.trim() || undefined
+                              : undefined,
+                          );
+                          setShowInstagramGrid(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--border-strong)" }}
+                      >
+                        <LayoutGrid size={14} style={{ color: "var(--accent)" }} />
+                        Instagram Grid &amp; Carousels
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowBatch(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--border-strong)" }}
+                      >
+                        <ListPlus size={14} />
+                        Batch links
+                      </button>
+                    </div>
+                    <span className="text-[11.5px] text-[var(--text-muted)]">
+                      Tip: Press Cmd/Ctrl + N anytime to focus the link box
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center gap-3 text-center">
+                  <div
+                    className="flex h-12 w-12 items-center justify-center rounded-xl border"
+                    style={{
+                      backgroundColor: "var(--bg-surface)",
+                      borderColor: "var(--border-subtle)",
+                    }}
                   >
-                    <ListPlus size={14} />
-                    Batch links
-                  </button>
+                    <FolderDown size={22} style={{ color: "var(--accent)" }} />
+                  </div>
+                  <div className="max-w-md">
+                    <p className="text-[14.5px] font-semibold">
+                      No downloads match this filter
+                    </p>
+                    <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
+                      Clear the search filter or switch to another category or queue.
+                    </p>
+                  </div>
                 </div>
               )}
             </div>
@@ -976,6 +1032,23 @@ export function MainWindow() {
                     <span className="truncate font-semibold">
                       {primaryTask.filename}
                     </span>
+                    {primaryTask.status === "running" &&
+                      primaryTask.downloadedBytes === 0 && (
+                        <span
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
+                          style={{
+                            backgroundColor: "var(--accent-soft)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          <Loader2 size={12} className="animate-spin" />
+                          {primaryTask.packId === "ytdlp"
+                            ? !toolchainState.ytdlpPath || !toolchainState.ffmpegPath
+                              ? "First-time setup: installing yt-dlp / ffmpeg & preparing media..."
+                              : "Extracting media stream & formats..."
+                            : "Connecting to server..."}
+                        </span>
+                      )}
                     <span className="tabular-nums text-[12px] text-[var(--text-secondary)]">
                       {formatBytes(primaryTask.downloadedBytes)} /{" "}
                       {formatBytes(primaryTask.totalSize)} (
@@ -1036,12 +1109,24 @@ export function MainWindow() {
                 </div>
               </div>
 
-              <SegmentBar
-                segments={primaryTask.segments}
-                totalSize={primaryTask.totalSize}
-                downloadedBytes={primaryTask.downloadedBytes}
-                height={14}
-              />
+              {primaryTask.status === "running" &&
+              (primaryTask.downloadedBytes === 0 ||
+                ((!primaryTask.totalSize || primaryTask.totalSize <= 0) &&
+                  primaryTask.segments.length === 0)) ? (
+                <div
+                  className="relative h-[14px] w-full overflow-hidden rounded-full"
+                  style={{ backgroundColor: "var(--track-bg)" }}
+                >
+                  <div className="vdm-indeterminate-bar h-full rounded-full" />
+                </div>
+              ) : (
+                <SegmentBar
+                  segments={primaryTask.segments}
+                  totalSize={primaryTask.totalSize}
+                  downloadedBytes={primaryTask.downloadedBytes}
+                  height={14}
+                />
+              )}
 
               {/* Fast 3-Layer Security Shield Verdict Row */}
               {primaryTask.status === "completed" && (
