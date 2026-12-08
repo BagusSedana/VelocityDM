@@ -433,6 +433,683 @@ pub fn is_instagram_url(raw_url: &str) -> bool {
     lower == "instagram.com" || lower.ends_with(".instagram.com")
 }
 
+pub fn is_pinterest_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower == "pin.it" || lower.ends_with(".pin.it") {
+        return true;
+    }
+    let parts: Vec<&str> = lower.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let Some(idx) = parts.iter().rposition(|&p| p == "pinterest") else {
+        return false;
+    };
+    let tld_parts = &parts[idx + 1..];
+    match tld_parts.len() {
+        1 => {
+            let tld = tld_parts[0];
+            (2..=6).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_alphabetic())
+        }
+        2 => {
+            matches!(tld_parts[0], "co" | "com" | "org" | "net")
+                && tld_parts[1].len() == 2
+                && tld_parts[1].chars().all(|c| c.is_ascii_alphabetic())
+        }
+        _ => false,
+    }
+}
+
+pub fn is_pinterest_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    parsed.host_str().map(is_pinterest_host).unwrap_or(false)
+}
+
+pub fn extract_pinterest_pin_id(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let segs: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    for pair in segs.windows(2) {
+        if pair[0].eq_ignore_ascii_case("pin") {
+            let id_candidate = pair[1]
+                .rsplit("--")
+                .next()
+                .unwrap_or(pair[1])
+                .trim_matches('/');
+            let digits: String = id_candidate
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                return Some(digits);
+            }
+            if !id_candidate.is_empty()
+                && id_candidate
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Some(id_candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinterestMediaItem {
+    pub url: String,
+    pub fallback_url: Option<String>,
+    pub ext: &'static str,
+    pub is_video: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinterestPinMedia {
+    pub pin_id: String,
+    pub canonical_url: String,
+    pub title: Option<String>,
+    pub items: Vec<PinterestMediaItem>,
+}
+
+fn infer_pinterest_ext(url: &str, default_ext: &'static str) -> &'static str {
+    let lower = Url::parse(url)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|| url.to_ascii_lowercase());
+    if lower.ends_with(".mp4") {
+        "mp4"
+    } else if lower.ends_with(".mov") {
+        "mov"
+    } else if lower.ends_with(".webm") {
+        "webm"
+    } else if lower.ends_with(".gif") {
+        "gif"
+    } else if lower.ends_with(".png") {
+        "png"
+    } else if lower.ends_with(".webp") {
+        "webp"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "jpg"
+    } else {
+        default_ext
+    }
+}
+
+pub fn upgrade_pinimg_to_originals(raw_url: &str) -> Option<String> {
+    let mut parsed = Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "i.pinimg.com" {
+        return None;
+    }
+    let segs: Vec<String> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    let first = segs[0].as_str();
+    if first == "originals" {
+        return None;
+    }
+    let is_size_prefix = first
+        .as_bytes()
+        .first()
+        .map(|b| b.is_ascii_digit())
+        .unwrap_or(false)
+        && first.contains('x');
+    if !is_size_prefix {
+        return None;
+    }
+    let rest = segs[1..].join("/");
+    parsed.set_path(&format!("/originals/{rest}"));
+    Some(parsed.to_string())
+}
+
+fn unescape_html_basic(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("\\u0026", "&")
+        .replace("\\/", "/")
+}
+
+fn extract_video_from_list(video_list: &Value) -> Option<PinterestMediaItem> {
+    let obj = video_list.as_object()?;
+    const PREFERRED_KEYS: &[&str] = &[
+        "V_720P", "V_EXP7", "V_EXP6", "V_EXP5", "V_EXP4", "V_EXP3", "V_480P", "V_360P",
+    ];
+    for key in PREFERRED_KEYS {
+        if let Some(url) = obj
+            .get(*key)
+            .and_then(|v| v.get("url"))
+            .and_then(|u| u.as_str())
+            .filter(|u| u.starts_with("http"))
+        {
+            let ext = infer_pinterest_ext(url, "mp4");
+            if ext == "mp4" || ext == "mov" || ext == "webm" {
+                return Some(PinterestMediaItem {
+                    url: url.to_string(),
+                    fallback_url: None,
+                    ext,
+                    is_video: true,
+                });
+            }
+        }
+    }
+    for entry in obj.values() {
+        if let Some(url) = entry
+            .get("url")
+            .and_then(|u| u.as_str())
+            .filter(|u| u.starts_with("http"))
+        {
+            let ext = infer_pinterest_ext(url, "");
+            if ext == "mp4" || ext == "mov" || ext == "webm" {
+                return Some(PinterestMediaItem {
+                    url: url.to_string(),
+                    fallback_url: None,
+                    ext,
+                    is_video: true,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn extract_image_from_pin_node(node: &Value) -> Option<PinterestMediaItem> {
+    let candidates = [
+        node.pointer("/images/orig/url"),
+        node.pointer("/images/originals/url"),
+        node.pointer("/imageSpec_orig/url"),
+        node.pointer("/image_large_url"),
+        node.pointer("/images/736x/url"),
+        node.pointer("/imageSpec_736x/url"),
+        node.pointer("/images/564x/url"),
+    ];
+    for cand in candidates {
+        if let Some(url) = cand
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http"))
+        {
+            let clean = unescape_html_basic(url);
+            if clean.contains("/avatars/") || clean.contains("/75x75_") {
+                continue;
+            }
+            if let Some(upgraded) = upgrade_pinimg_to_originals(&clean) {
+                let ext = infer_pinterest_ext(&upgraded, "jpg");
+                return Some(PinterestMediaItem {
+                    url: upgraded,
+                    fallback_url: Some(clean),
+                    ext,
+                    is_video: false,
+                });
+            }
+            let ext = infer_pinterest_ext(&clean, "jpg");
+            return Some(PinterestMediaItem {
+                url: clean,
+                fallback_url: None,
+                ext,
+                is_video: false,
+            });
+        }
+    }
+    None
+}
+
+fn extract_title_from_pin_node(node: &Value) -> Option<String> {
+    for key in ["grid_title", "title", "seo_title", "headline", "name"] {
+        if let Some(s) = node.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("pinterest") {
+                return Some(trimmed.chars().take(120).collect());
+            }
+        }
+    }
+    None
+}
+
+fn extract_items_from_pin_node(node: &Value) -> Vec<PinterestMediaItem> {
+    let mut items = Vec::new();
+    if let Some(pages) = node
+        .pointer("/story_pin_data/pages")
+        .or_else(|| node.pointer("/storyPinData/pages"))
+        .and_then(|v| v.as_array())
+    {
+        for page in pages {
+            if let Some(blocks) = page.get("blocks").and_then(|b| b.as_array()) {
+                for block in blocks {
+                    if let Some(vl) = block
+                        .pointer("/video/video_list")
+                        .or_else(|| block.pointer("/videoDataV2/videoList720P"))
+                        .or_else(|| block.pointer("/videoDataV2/videoListMobile"))
+                    {
+                        if let Some(item) = extract_video_from_list(vl) {
+                            items.push(item);
+                            continue;
+                        }
+                    }
+                    if let Some(img_node) = block.get("image") {
+                        if let Some(item) = extract_image_from_pin_node(img_node) {
+                            items.push(item);
+                        }
+                    }
+                }
+            }
+            if items.is_empty() {
+                if let Some(item) = extract_image_from_pin_node(page) {
+                    items.push(item);
+                }
+            }
+        }
+        if !items.is_empty() {
+            return items;
+        }
+    }
+
+    for ptr in [
+        "/videos/video_list",
+        "/videos/videoList",
+        "/video_list",
+        "/videoDataV2/videoList720P",
+        "/videoDataV2/videoListMobile",
+    ] {
+        if let Some(vl) = node.pointer(ptr) {
+            if let Some(item) = extract_video_from_list(vl) {
+                items.push(item);
+                return items;
+            }
+        }
+    }
+
+    if let Some(item) = extract_image_from_pin_node(node) {
+        items.push(item);
+    }
+
+    items
+}
+
+fn json_node_matches_pin_id(node: &Value, pin_id: &str) -> bool {
+    if pin_id.is_empty() {
+        return false;
+    }
+    for key in ["id", "entityId", "pin_id", "pinId"] {
+        match node.get(key) {
+            Some(Value::String(s)) if s == pin_id => return true,
+            Some(Value::Number(n)) if n.to_string() == pin_id => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn find_pin_node_in_json<'a>(val: &'a Value, pin_id: &str, depth: usize) -> Option<&'a Value> {
+    if depth > 24 {
+        return None;
+    }
+    match val {
+        Value::Object(map) => {
+            if json_node_matches_pin_id(val, pin_id)
+                && (val.get("images").is_some()
+                    || val.get("imageSpec_orig").is_some()
+                    || val.get("videos").is_some()
+                    || val.get("story_pin_data").is_some()
+                    || val.get("storyPinData").is_some())
+            {
+                return Some(val);
+            }
+            for child in map.values() {
+                if let Some(found) = find_pin_node_in_json(child, pin_id, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_pin_node_in_json(child, pin_id, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_json_ld_media(val: &Value) -> (Option<String>, Vec<PinterestMediaItem>) {
+    let mut title = extract_title_from_pin_node(val);
+    let mut items = Vec::new();
+
+    if let Some(content_url) = val
+        .get("contentUrl")
+        .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with("http"))
+    {
+        let clean = unescape_html_basic(content_url);
+        let ext = infer_pinterest_ext(&clean, "mp4");
+        if matches!(ext, "mp4" | "mov" | "webm") {
+            items.push(PinterestMediaItem {
+                url: clean,
+                fallback_url: None,
+                ext,
+                is_video: true,
+            });
+            return (title, items);
+        }
+    }
+
+    let img_url = match val.get("image") {
+        Some(Value::String(s)) if s.starts_with("http") => Some(s.as_str()),
+        Some(Value::Object(o)) => o
+            .get("url")
+            .or_else(|| o.get("contentUrl"))
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http")),
+        Some(Value::Array(arr)) => arr.first().and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("url").and_then(|u| u.as_str()))
+                .filter(|u| u.starts_with("http"))
+        }),
+        _ => None,
+    };
+
+    if let Some(raw_img) = img_url {
+        let clean = unescape_html_basic(raw_img);
+        if let Some(upgraded) = upgrade_pinimg_to_originals(&clean) {
+            let ext = infer_pinterest_ext(&upgraded, "jpg");
+            items.push(PinterestMediaItem {
+                url: upgraded,
+                fallback_url: Some(clean),
+                ext,
+                is_video: false,
+            });
+        } else {
+            let ext = infer_pinterest_ext(&clean, "jpg");
+            items.push(PinterestMediaItem {
+                url: clean,
+                fallback_url: None,
+                ext,
+                is_video: false,
+            });
+        }
+    }
+
+    if title.is_none() {
+        if let Some(desc) = val.get("description").and_then(|v| v.as_str()) {
+            let t = desc.trim();
+            if !t.is_empty() {
+                title = Some(t.chars().take(120).collect());
+            }
+        }
+    }
+
+    (title, items)
+}
+
+fn extract_attr_value(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let preceded_ok = pos == 0
+            || lower.as_bytes()[pos - 1].is_ascii_whitespace()
+            || lower.as_bytes()[pos - 1] == b'<';
+        let after_eq = pos + needle.len();
+        search_from = after_eq;
+        if !preceded_ok || after_eq >= tag.len() {
+            continue;
+        }
+        let rest = &tag[after_eq..];
+        let first = rest.as_bytes()[0];
+        if first == b'"' || first == b'\'' {
+            let quote = first as char;
+            if let Some(end) = rest[1..].find(quote) {
+                return Some(unescape_html_basic(&rest[1..1 + end]));
+            }
+        } else {
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                .unwrap_or(rest.len());
+            if end > 0 {
+                return Some(unescape_html_basic(&rest[..end]));
+            }
+        }
+    }
+    None
+}
+
+fn extract_html_meta_content(html: &str, meta_key: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<meta") {
+        let start = pos + rel;
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        pos = end;
+        let tag = &html[start..end];
+        let matches_key = extract_attr_value(tag, "property")
+            .map(|v| v.eq_ignore_ascii_case(meta_key))
+            .unwrap_or(false)
+            || extract_attr_value(tag, "name")
+                .map(|v| v.eq_ignore_ascii_case(meta_key))
+                .unwrap_or(false);
+        if matches_key {
+            if let Some(content) = extract_attr_value(tag, "content") {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scan_pinimg_originals_in_html(html: &str) -> Option<String> {
+    let needle = "https://i.pinimg.com/originals/";
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find(needle) {
+        let start = pos + rel;
+        let rest = &html[start..];
+        let end = rest
+            .find(|c: char| {
+                c.is_ascii_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | '\\' | ')' | ']' | '}')
+            })
+            .unwrap_or(rest.len());
+        pos = start + needle.len();
+        let candidate = &rest[..end];
+        if candidate.len() > needle.len() + 4 && !candidate.contains("/avatars/") {
+            let ext = infer_pinterest_ext(candidate, "");
+            if matches!(ext, "jpg" | "png" | "gif" | "webp") {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_pinterest_pin_html(html: &str, final_url: &str) -> Option<PinterestPinMedia> {
+    let pin_id = extract_pinterest_pin_id(final_url).unwrap_or_default();
+    let canonical_url = if !pin_id.is_empty() {
+        format!("https://www.pinterest.com/pin/{pin_id}/")
+    } else {
+        final_url.to_string()
+    };
+
+    let mut json_ld_items: Vec<PinterestMediaItem> = Vec::new();
+    let mut json_ld_title: Option<String> = None;
+
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<script") {
+        let open_start = pos + rel;
+        let Some(open_end_rel) = lower[open_start..].find('>') else {
+            break;
+        };
+        let content_start = open_start + open_end_rel + 1;
+        let Some(close_rel) = lower[content_start..].find("</script>") else {
+            break;
+        };
+        let content_end = content_start + close_rel;
+        pos = content_end + "</script>".len();
+
+        let open_tag = &lower[open_start..content_start];
+        let is_ld_json = open_tag.contains("application/ld+json");
+        let is_state_json = open_tag.contains("application/json")
+            || open_tag.contains("__pws_initial_props__")
+            || open_tag.contains("data-relay-response");
+        if !is_ld_json && !is_state_json {
+            continue;
+        }
+
+        let body = html[content_start..content_end].trim();
+        if body.is_empty() || !body.starts_with(['{', '[']) {
+            continue;
+        }
+        let Ok(json) = serde_json::from_str::<Value>(body) else {
+            continue;
+        };
+
+        if is_ld_json {
+            let nodes: Vec<&Value> = match &json {
+                Value::Array(arr) => arr.iter().collect(),
+                other => vec![other],
+            };
+            for node in nodes {
+                let (t, items) = extract_json_ld_media(node);
+                if json_ld_title.is_none() {
+                    json_ld_title = t;
+                }
+                if !items.is_empty() && json_ld_items.is_empty() {
+                    json_ld_items = items;
+                }
+            }
+            continue;
+        }
+
+        if !pin_id.is_empty() {
+            if let Some(pin_node) = find_pin_node_in_json(&json, &pin_id, 0) {
+                let items = extract_items_from_pin_node(pin_node);
+                if !items.is_empty() {
+                    let title = extract_title_from_pin_node(pin_node)
+                        .or_else(|| extract_html_meta_content(html, "og:title"));
+                    return Some(PinterestPinMedia {
+                        pin_id,
+                        canonical_url,
+                        title,
+                        items,
+                    });
+                }
+            }
+        }
+    }
+
+    let og_title = extract_html_meta_content(html, "og:title")
+        .or_else(|| extract_html_meta_content(html, "twitter:title"));
+    let fallback_title = json_ld_title.or(og_title);
+    let resolved_id = if pin_id.is_empty() {
+        "pin".to_string()
+    } else {
+        pin_id
+    };
+
+    if !json_ld_items.is_empty() {
+        return Some(PinterestPinMedia {
+            pin_id: resolved_id,
+            canonical_url,
+            title: fallback_title,
+            items: json_ld_items,
+        });
+    }
+
+    for key in ["og:video:secure_url", "og:video:url", "og:video"] {
+        if let Some(vid_url) = extract_html_meta_content(html, key) {
+            if vid_url.starts_with("http") {
+                let ext = infer_pinterest_ext(&vid_url, "");
+                if matches!(ext, "mp4" | "mov" | "webm") {
+                    return Some(PinterestPinMedia {
+                        pin_id: resolved_id,
+                        canonical_url,
+                        title: fallback_title,
+                        items: vec![PinterestMediaItem {
+                            url: vid_url,
+                            fallback_url: None,
+                            ext,
+                            is_video: true,
+                        }],
+                    });
+                }
+            }
+        }
+    }
+
+    for key in ["og:image:secure_url", "og:image", "twitter:image:src", "twitter:image"] {
+        if let Some(img_url) = extract_html_meta_content(html, key) {
+            if img_url.starts_with("http") && !img_url.contains("pinterest_logo") {
+                if let Some(upgraded) = upgrade_pinimg_to_originals(&img_url) {
+                    let ext = infer_pinterest_ext(&upgraded, "jpg");
+                    return Some(PinterestPinMedia {
+                        pin_id: resolved_id,
+                        canonical_url,
+                        title: fallback_title,
+                        items: vec![PinterestMediaItem {
+                            url: upgraded,
+                            fallback_url: Some(img_url),
+                            ext,
+                            is_video: false,
+                        }],
+                    });
+                }
+                let ext = infer_pinterest_ext(&img_url, "jpg");
+                return Some(PinterestPinMedia {
+                    pin_id: resolved_id,
+                    canonical_url,
+                    title: fallback_title,
+                    items: vec![PinterestMediaItem {
+                        url: img_url,
+                        fallback_url: None,
+                        ext,
+                        is_video: false,
+                    }],
+                });
+            }
+        }
+    }
+
+    if let Some(orig_url) = scan_pinimg_originals_in_html(html) {
+        let ext = infer_pinterest_ext(&orig_url, "jpg");
+        return Some(PinterestPinMedia {
+            pin_id: resolved_id,
+            canonical_url,
+            title: fallback_title,
+            items: vec![PinterestMediaItem {
+                url: orig_url,
+                fallback_url: None,
+                ext,
+                is_video: false,
+            }],
+        });
+    }
+
+    None
+}
+
 pub fn derive_provisional_media_stem(raw_url: &str) -> String {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return "media_download".to_string();
@@ -454,22 +1131,31 @@ pub fn derive_provisional_media_stem(raw_url: &str) -> String {
         "x"
     } else if host.contains("facebook") || host == "fb.watch" {
         "facebook"
+    } else if is_pinterest_host(&host) {
+        "pinterest"
     } else if host.contains("reddit") || host == "v.redd.it" {
         "reddit"
     } else {
         "media"
     };
 
-    let raw_slug = parsed
-        .query_pairs()
-        .find(|(k, v)| (k == "v" || k == "id") && !v.trim().is_empty())
-        .map(|(_, v)| v.into_owned())
-        .or_else(|| {
-            parsed
-                .path_segments()
-                .and_then(|segs| segs.rev().find(|s| !s.trim().is_empty()).map(str::to_string))
-        })
-        .unwrap_or_else(|| "item".to_string());
+    let raw_slug = if is_pinterest_host(&host) {
+        extract_pinterest_pin_id(raw_url)
+    } else {
+        None
+    }
+    .or_else(|| {
+        parsed
+            .query_pairs()
+            .find(|(k, v)| (k == "v" || k == "id") && !v.trim().is_empty())
+            .map(|(_, v)| v.into_owned())
+    })
+    .or_else(|| {
+        parsed
+            .path_segments()
+            .and_then(|segs| segs.rev().find(|s| !s.trim().is_empty()).map(str::to_string))
+    })
+    .unwrap_or_else(|| "item".to_string());
 
     let clean_slug: String = raw_slug
         .chars()
