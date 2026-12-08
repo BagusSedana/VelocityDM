@@ -14,7 +14,7 @@ Paste link apa saja atau tangkap download otomatis dari Chrome, Edge & Brave —
 [![Build & Release](https://img.shields.io/github/actions/workflow/status/BagusSedana/VelocityDM/build-release.yml?label=Build%20%26%20Release&logo=github)](https://github.com/BagusSedana/VelocityDM/actions)
 [![Release](https://img.shields.io/github/v/release/BagusSedana/VelocityDM?label=release&color=2f7cf6)](https://github.com/BagusSedana/VelocityDM/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20M1%E2%80%93M3%20Pro-0ea5e9)](https://github.com/BagusSedana/VelocityDM/releases/latest)
+[![Platforms](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20M1%E2%80%93M4-0ea5e9)](https://github.com/BagusSedana/VelocityDM/releases/latest)
 [![Rust + Tauri v2](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%20v2-f97316?logo=rust)](Cargo.toml)
 
 <br />
@@ -83,19 +83,31 @@ Unduh installer resmi dari halaman **[GitHub Releases](https://github.com/BagusS
 | `VelocityDM_*_x64_en-US.msi` | Paket installer MSI |
 | `VelocityDM-*-Windows-x64-portable.exe` | Versi portable 1 file `.exe` (langsung double-click tanpa install) |
 
-### macOS Apple Silicon (M1 / M2 / M3 Pro)
+### macOS Apple Silicon (M1 / M2 / M3 / M4)
+
+#### Opsi 1 — Install 1 Baris via Terminal *(Direkomendasikan — bebas warning Gatekeeper di macOS 15 Sequoia / 26 Tahoe)*
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BagusSedana/VelocityDM/main/scripts/install-macos.sh | bash
+```
+
+Otomatis mengunduh rilis Apple Silicon terbaru, memasang `VelocityDM.app` ke `/Applications`, membersihkan karantina macOS, dan langsung membuka aplikasi tanpa popup di **M1 / M2 / M3 / M4**.
+
+#### Opsi 2 — Unduh `.dmg` Manual
 
 1. Unduh **`VelocityDM-*-macOS-AppleSilicon.dmg`** dari [GitHub Releases](https://github.com/BagusSedana/VelocityDM/releases/latest).
 2. Buka `.dmg` lalu geser **VelocityDM.app** ke folder **Applications**.
-3. **Saat pertama kali dibuka:** karena build open-source ini ditandatangani ad-hoc, jika macOS Gatekeeper muncul, klik kanan `VelocityDM.app` → **Open** → **Open**, atau jalankan sekali di Terminal:
-   ```bash
-   xattr -cr /Applications/VelocityDM.app
-   ```
-4. *(Opsional)* `yt-dlp` dan `ffmpeg` akan terpasang otomatis saat pertama kali download media, atau bisa dipasang lebih dulu via Homebrew:
-   ```bash
-   brew install ffmpeg yt-dlp
-   ```
+3. **Saat pertama kali dibuka (build open-source ad-hoc signed):** File `.dmg` yang diunduh lewat browser otomatis mendapat flag karantina macOS sehingga **macOS 15 Sequoia / 26 Tahoe** menampilkan popup *"VelocityDM" Not Opened* (Apple sudah menghapus cara lama klik kanan → Open sejak macOS 15+). Izinkan sekali saja dengan salah satu cara berikut:
+   - **Paling cepat (Terminal, sekali saja):**
+     ```bash
+     xattr -cr /Applications/VelocityDM.app
+     ```
+   - **Tanpa Terminal (macOS 15+ / 26):** Klik **Done** → buka **System Settings → Privacy & Security** → scroll ke bagian **Security** → klik **Open Anyway** di sebelah pesan `"VelocityDM" was blocked...`. *(Di macOS 14 Sonoma ke bawah, cara lama klik kanan `VelocityDM.app` → **Open** → **Open** masih berlaku.)*
 
+*(Opsional)* `yt-dlp` dan `ffmpeg` akan terpasang otomatis saat pertama kali download media, atau bisa dipasang lebih dulu via Homebrew:
+```bash
+brew install ffmpeg yt-dlp
+```
 ---
 
 <a id="cara-pakai"></a>
