@@ -29,4 +29,31 @@ describe("detectUrlSource", () => {
 
     expect(detectUrlSource("not-a-url")).toBeNull();
   });
+
+  it("identifies Pinterest regional domains and pin.it shortlinks without catching pinimg direct CDN files", () => {
+    expect(
+      detectUrlSource("https://www.pinterest.com/pin/123456789/"),
+    ).toEqual({ label: "Pinterest", kind: "media" });
+
+    expect(
+      detectUrlSource("https://id.pinterest.com/pin/987654321/"),
+    ).toEqual({ label: "Pinterest", kind: "media" });
+
+    expect(
+      detectUrlSource("https://www.pinterest.co.uk/pin/111222333/"),
+    ).toEqual({ label: "Pinterest", kind: "media" });
+
+    expect(detectUrlSource("https://pin.it/3AbCdEfGh")).toEqual({
+      label: "Pinterest",
+      kind: "media",
+    });
+
+    expect(
+      detectUrlSource("https://i.pinimg.com/originals/ab/cd/ef/pic.jpg"),
+    ).toEqual({ label: "Direct link", kind: "direct" });
+
+    expect(
+      detectUrlSource("https://pinterest.evil.com/pin/123"),
+    ).toEqual({ label: "Direct link", kind: "direct" });
+  });
 });

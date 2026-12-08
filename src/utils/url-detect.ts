@@ -27,6 +27,32 @@ const MEDIA_HOSTS = [
   "ted.com",
 ];
 
+function isPinterestHost(host: string): boolean {
+  const lower = host.replace(/\.+$/, "").toLowerCase();
+  if (lower === "pin.it" || lower.endsWith(".pin.it")) {
+    return true;
+  }
+  const parts = lower.split(".");
+  if (parts.length < 2) {
+    return false;
+  }
+  const idx = parts.lastIndexOf("pinterest");
+  if (idx === -1) {
+    return false;
+  }
+  const tldParts = parts.slice(idx + 1);
+  if (tldParts.length === 1) {
+    return /^[a-z]{2,6}$/.test(tldParts[0]);
+  }
+  if (tldParts.length === 2) {
+    return (
+      ["co", "com", "org", "net"].includes(tldParts[0]) &&
+      /^[a-z]{2}$/.test(tldParts[1])
+    );
+  }
+  return false;
+}
+
 export function detectUrlSource(raw: string): DetectedSource | null {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
@@ -55,6 +81,9 @@ export function detectUrlSource(raw: string): DetectedSource | null {
   }
   if (parsed.pathname.toLowerCase().endsWith(".m3u8")) {
     return { label: "HLS stream", kind: "hls" };
+  }
+  if (isPinterestHost(host)) {
+    return { label: "Pinterest", kind: "media" };
   }
   if (MEDIA_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) {
     if (host.includes("youtu")) return { label: "YouTube", kind: "media" };
