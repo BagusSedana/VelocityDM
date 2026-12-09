@@ -529,6 +529,8 @@ fn infer_pinterest_ext(url: &str, default_ext: &'static str) -> &'static str {
         "mov"
     } else if lower.ends_with(".webm") {
         "webm"
+    } else if lower.ends_with(".m3u8") {
+        "m3u8"
     } else if lower.ends_with(".gif") {
         "gif"
     } else if lower.ends_with(".png") {
@@ -620,6 +622,40 @@ fn extract_video_from_list(video_list: &Value) -> Option<PinterestMediaItem> {
                     url: url.to_string(),
                     fallback_url: None,
                     ext,
+                    is_video: true,
+                });
+            }
+        }
+    }
+    const HLS_KEYS: &[&str] = &["V_HLSV4", "V_HLSV3_WEB", "V_HLS"];
+    for key in HLS_KEYS {
+        if let Some(url) = obj
+            .get(*key)
+            .and_then(|v| v.get("url"))
+            .and_then(|u| u.as_str())
+            .filter(|u| u.starts_with("http"))
+        {
+            if infer_pinterest_ext(url, "") == "m3u8" {
+                return Some(PinterestMediaItem {
+                    url: url.to_string(),
+                    fallback_url: None,
+                    ext: "m3u8",
+                    is_video: true,
+                });
+            }
+        }
+    }
+    for entry in obj.values() {
+        if let Some(url) = entry
+            .get("url")
+            .and_then(|u| u.as_str())
+            .filter(|u| u.starts_with("http"))
+        {
+            if infer_pinterest_ext(url, "") == "m3u8" {
+                return Some(PinterestMediaItem {
+                    url: url.to_string(),
+                    fallback_url: None,
+                    ext: "m3u8",
                     is_video: true,
                 });
             }
@@ -799,7 +835,7 @@ fn extract_json_ld_media(val: &Value) -> (Option<String>, Vec<PinterestMediaItem
     {
         let clean = unescape_html_basic(content_url);
         let ext = infer_pinterest_ext(&clean, "mp4");
-        if matches!(ext, "mp4" | "mov" | "webm") {
+        if matches!(ext, "mp4" | "mov" | "webm" | "m3u8") {
             items.push(PinterestMediaItem {
                 url: clean,
                 fallback_url: None,
@@ -954,6 +990,7 @@ pub fn parse_pinterest_pin_html(html: &str, final_url: &str) -> Option<Pinterest
 
     let mut json_ld_items: Vec<PinterestMediaItem> = Vec::new();
     let mut json_ld_title: Option<String> = None;
+    let mut state_pin_media: Option<PinterestPinMedia> = None;
 
     let lower = html.to_ascii_lowercase();
     let mut pos = 0usize;
@@ -996,8 +1033,12 @@ pub fn parse_pinterest_pin_html(html: &str, final_url: &str) -> Option<Pinterest
                 if json_ld_title.is_none() {
                     json_ld_title = t;
                 }
-                if !items.is_empty() && json_ld_items.is_empty() {
-                    json_ld_items = items;
+                if !items.is_empty() {
+                    let new_has_video = items.iter().any(|i| i.is_video);
+                    let cur_has_video = json_ld_items.iter().any(|i| i.is_video);
+                    if json_ld_items.is_empty() || (new_has_video && !cur_has_video) {
+                        json_ld_items = items;
+                    }
                 }
             }
             continue;
@@ -1009,12 +1050,22 @@ pub fn parse_pinterest_pin_html(html: &str, final_url: &str) -> Option<Pinterest
                 if !items.is_empty() {
                     let title = extract_title_from_pin_node(pin_node)
                         .or_else(|| extract_html_meta_content(html, "og:title"));
-                    return Some(PinterestPinMedia {
-                        pin_id,
-                        canonical_url,
-                        title,
-                        items,
-                    });
+                    if items.iter().any(|i| i.is_video) {
+                        return Some(PinterestPinMedia {
+                            pin_id,
+                            canonical_url,
+                            title,
+                            items,
+                        });
+                    }
+                    if state_pin_media.is_none() {
+                        state_pin_media = Some(PinterestPinMedia {
+                            pin_id: pin_id.clone(),
+                            canonical_url: canonical_url.clone(),
+                            title,
+                            items,
+                        });
+                    }
                 }
             }
         }
@@ -1028,6 +1079,19 @@ pub fn parse_pinterest_pin_html(html: &str, final_url: &str) -> Option<Pinterest
     } else {
         pin_id
     };
+
+    if json_ld_items.iter().any(|i| i.is_video) {
+        return Some(PinterestPinMedia {
+            pin_id: resolved_id,
+            canonical_url,
+            title: fallback_title,
+            items: json_ld_items,
+        });
+    }
+
+    if let Some(state_media) = state_pin_media {
+        return Some(state_media);
+    }
 
     if !json_ld_items.is_empty() {
         return Some(PinterestPinMedia {
@@ -1836,6 +1900,120 @@ impl YtDlpPack {
             final_path: first_saved_path,
         })
     }
+
+    async fn download_hls_url_via_ytdlp(
+        &self,
+        ytdlp_bin: &Path,
+        ffmpeg_bin: Option<&Path>,
+        proxy_url: Option<&str>,
+        hls_url: &str,
+        title_hint: Option<&str>,
+        req: &DownloadRequest,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<DownloadResult, CoreError> {
+        let mut cmd = Command::new(ytdlp_bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "--no-playlist",
+            "--force-overwrites",
+            "--merge-output-format",
+            "mp4",
+        ]);
+        if let Some(p) = proxy_url {
+            cmd.args(["--proxy", p]);
+        }
+        if let Some(ffmpeg) = ffmpeg_bin {
+            if let Some(dir) = ffmpeg.parent() {
+                cmd.arg("--ffmpeg-location").arg(dir);
+            }
+        }
+        cmd.args(["--add-header", "Referer:https://www.pinterest.com/"]);
+        let escaped_out = escape_ytdlp_output_template(&req.target_path);
+        cmd.arg("-o")
+            .arg(&escaped_out)
+            .arg("--")
+            .arg(hls_url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if let Ok(md) = std::fs::metadata(&req.target_path) {
+            if md.len() == 0 {
+                let _ = std::fs::remove_file(&req.target_path);
+            }
+        }
+
+        let mut child = cmd.spawn()?;
+        let status = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(CoreError::Cancelled);
+                }
+                child.wait().await?
+            }
+            st = child.wait() => st?,
+        };
+        if !status.success() {
+            return Err(CoreError::Other(format!(
+                "yt-dlp HLS fallback exited with status {status}"
+            )));
+        }
+
+        let mut actual_path = req.target_path.clone();
+        let final_size = std::fs::metadata(&actual_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if final_size == 0 {
+            return Err(CoreError::Other(
+                "yt-dlp HLS fallback produced 0 bytes".to_string(),
+            ));
+        }
+
+        if is_provisional_media_filename(&req.target_path, &req.url) {
+            if let Some(title) = title_hint.filter(|s| !s.trim().is_empty()) {
+                let pretty_name = sanitize_media_title(title, "mp4");
+                if let Some(parent) = actual_path.parent() {
+                    if let Ok(reserved) = resolve_and_reserve_path(
+                        parent,
+                        &pretty_name,
+                        ConflictPolicy::AutoRename,
+                    ) {
+                        let _ = std::fs::remove_file(&reserved);
+                        if std::fs::rename(&actual_path, &reserved).is_ok() {
+                            actual_path = reserved;
+                        }
+                    }
+                }
+            }
+        }
+
+        let resolved_final_path = if actual_path != req.target_path {
+            Some(actual_path)
+        } else {
+            None
+        };
+
+        (req.on_progress)(ProgressReport {
+            downloaded_bytes: final_size,
+            total_size: Some(final_size),
+            speed_bps: 0,
+            eta_seconds: Some(0),
+            supports_range: false,
+            segments: vec![],
+        });
+
+        Ok(DownloadResult {
+            total_bytes: final_size,
+            supports_range: false,
+            etag: None,
+            last_modified: None,
+            final_path: resolved_final_path,
+        })
+    }
 }
 
 fn is_real_ytdlp_binary(path: &Path) -> bool {
@@ -1963,7 +2141,8 @@ impl DownloadPack for YtDlpPack {
                     )
                     .await
                 {
-                    let first_ext = pin_media.items.first().map(|i| i.ext).unwrap_or("jpg");
+                    let raw_ext = pin_media.items.first().map(|i| i.ext).unwrap_or("jpg");
+                    let first_ext = if raw_ext == "m3u8" { "mp4" } else { raw_ext };
                     let stem = pin_media
                         .title
                         .as_deref()
@@ -2039,7 +2218,11 @@ impl DownloadPack for YtDlpPack {
                     effective_url = pin_media.canonical_url.clone();
                 }
                 let has_video = pin_media.items.iter().any(|i| i.is_video);
-                if !has_video || pin_media.items.len() > 1 {
+                let all_direct = pin_media.items.iter().all(|i| i.ext != "m3u8");
+                if req.media_format == MediaFormat::Auto
+                    && all_direct
+                    && (!has_video || pin_media.items.len() > 1)
+                {
                     return self
                         .download_pinterest_media_items(&req, &pin_media, &mut cancel_rx)
                         .await;
@@ -2101,6 +2284,7 @@ impl DownloadPack for YtDlpPack {
                     effective_url = pin_media.canonical_url.clone();
                 }
                 let has_video = pin_media.items.iter().any(|i| i.is_video);
+                let all_direct = pin_media.items.iter().all(|i| i.ext != "m3u8");
                 if matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a) {
                     if !has_video {
                         return Err(CoreError::Other(
@@ -2108,7 +2292,7 @@ impl DownloadPack for YtDlpPack {
                                 .to_string(),
                         ));
                     }
-                } else if !has_video || pin_media.items.len() > 1 {
+                } else if req.media_format == MediaFormat::Auto && !has_video && all_direct {
                     return self
                         .download_pinterest_media_items(&req, &pin_media, &mut cancel_rx)
                         .await;
@@ -2164,7 +2348,7 @@ impl DownloadPack for YtDlpPack {
         }
         self.append_js_runtime_if_available(&mut cmd, &bin);
 
-        if let Some(ffmpeg) = ffmpeg_bin {
+        if let Some(ref ffmpeg) = ffmpeg_bin {
             if let Some(dir) = ffmpeg.parent() {
                 cmd.arg("--ffmpeg-location").arg(dir);
             }
@@ -2368,9 +2552,28 @@ impl DownloadPack for YtDlpPack {
             }
             if let Some(ref pin_media) = pin_fallback_media {
                 if !matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a) {
-                    return self
-                        .download_pinterest_media_items(&req, pin_media, &mut cancel_rx)
-                        .await;
+                    if let Some(hls) = pin_media
+                        .items
+                        .iter()
+                        .find(|i| i.is_video && i.ext == "m3u8")
+                    {
+                        return self
+                            .download_hls_url_via_ytdlp(
+                                &bin,
+                                ffmpeg_bin.as_deref(),
+                                proxy_url.as_deref(),
+                                &hls.url,
+                                pin_media.title.as_deref(),
+                                &req,
+                                &mut cancel_rx,
+                            )
+                            .await;
+                    }
+                    if pin_media.items.iter().all(|i| i.ext != "m3u8") {
+                        return self
+                            .download_pinterest_media_items(&req, pin_media, &mut cancel_rx)
+                            .await;
+                    }
                 }
             }
             if is_pinterest_url(&req.url)
@@ -2393,9 +2596,28 @@ impl DownloadPack for YtDlpPack {
                     )
                     .await
                 {
-                    return self
-                        .download_pinterest_media_items(&req, &pin_media, &mut cancel_rx)
-                        .await;
+                    if let Some(hls) = pin_media
+                        .items
+                        .iter()
+                        .find(|i| i.is_video && i.ext == "m3u8")
+                    {
+                        return self
+                            .download_hls_url_via_ytdlp(
+                                &bin,
+                                ffmpeg_bin.as_deref(),
+                                proxy_url.as_deref(),
+                                &hls.url,
+                                pin_media.title.as_deref(),
+                                &req,
+                                &mut cancel_rx,
+                            )
+                            .await;
+                    }
+                    if pin_media.items.iter().all(|i| i.ext != "m3u8") {
+                        return self
+                            .download_pinterest_media_items(&req, &pin_media, &mut cancel_rx)
+                            .await;
+                    }
                 }
             }
             if is_instagram_url(&req.url) && stderr_text.contains("There is no video in this post") {
@@ -2763,6 +2985,45 @@ mod tests {
         assert_eq!(
             og.items[0].fallback_url.as_deref(),
             Some("https://i.pinimg.com/736x/aa/bb/cc/photo.jpg")
+        );
+    }
+
+    #[test]
+    fn pinterest_video_object_hls_overrides_social_media_posting_poster() {
+        let html = r#"
+        <html><head>
+        <meta property="og:type" content="pinterestapp:pin">
+        <meta property="og:image" content="https://i.pinimg.com/736x/42/10/10/421010b9a29ab997497498cdd94ae65f.jpg">
+        <script type="application/ld+json">
+        {
+          "@type": "SocialMediaPosting",
+          "headline": "Club Videos Nightclub",
+          "image": "https://i.pinimg.com/originals/42/10/10/421010b9a29ab997497498cdd94ae65f.jpg"
+        }
+        </script>
+        <script type="application/ld+json">
+        {
+          "@type": "VideoObject",
+          "name": "Video femme",
+          "contentUrl": "https://v1.pinimg.com/videos/iht/hls/e4/a9/6d/e4a96d8b691127ed8b942bafc043955b.m3u8"
+        }
+        </script>
+        </head></html>
+        "#;
+
+        let parsed = parse_pinterest_pin_html(
+            html,
+            "https://id.pinterest.com/pin/979251512745126584/",
+        )
+        .expect("should parse HLS VideoObject over SocialMediaPosting poster");
+        assert_eq!(parsed.pin_id, "979251512745126584");
+        assert_eq!(parsed.title.as_deref(), Some("Club Videos Nightclub"));
+        assert_eq!(parsed.items.len(), 1);
+        assert!(parsed.items[0].is_video);
+        assert_eq!(parsed.items[0].ext, "m3u8");
+        assert_eq!(
+            parsed.items[0].url,
+            "https://v1.pinimg.com/videos/iht/hls/e4/a9/6d/e4a96d8b691127ed8b942bafc043955b.m3u8"
         );
     }
 }
