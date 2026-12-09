@@ -258,6 +258,11 @@ describe("MainWindow MP4 / MP3 format selector regressions", () => {
     await waitFor(() => {
       expect(getByText("Extracting...")).toBeTruthy();
       expect(getByText("Preparing...")).toBeTruthy();
+    });
+
+    fireEvent.click(getByText("instagram_ABC123.mp4"));
+
+    await waitFor(() => {
       expect(getByText("Extracting media stream & formats...")).toBeTruthy();
     });
   });
