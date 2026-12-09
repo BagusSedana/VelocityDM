@@ -189,4 +189,81 @@ describe("MainWindow MP4 / MP3 format selector regressions", () => {
       expect(getByText("Bali carousel")).toBeTruthy();
     });
   });
+
+  it("shows live extracting spinner and stage label while a media task is preparing", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_tasks") {
+        return [
+          {
+            id: "tsk_ig_1",
+            url: "https://www.instagram.com/reel/ABC123/",
+            refererUrl: null,
+            filename: "instagram_ABC123.mp4",
+            outputFolder: "C:\\Downloads",
+            categoryId: "video",
+            queueId: null,
+            packId: "ytdlp",
+            mediaFormat: "videoBest",
+            status: "running",
+            totalSize: null,
+            downloadedBytes: 0,
+            speedBps: 0,
+            speedLimitBps: 0,
+            etaSeconds: null,
+            supportsRange: false,
+            connections: 8,
+            headers: {},
+            etag: null,
+            lastModified: null,
+            errorMessage: null,
+            checksums: {},
+            securityReport: null,
+            description: "",
+            createdAt: 1700000000,
+            updatedAt: 1700000000,
+            completedAt: null,
+            segments: [],
+          },
+        ];
+      }
+      if (cmd === "list_categories" || cmd === "list_queues") return [];
+      if (cmd === "get_bridge_status")
+        return { listeningPort: 17320, connectedClients: 0 };
+      if (cmd === "get_toolchain_status")
+        return { ytdlpPath: "C:\\bin\\yt-dlp.exe", ffmpegPath: "C:\\bin\\ffmpeg.exe" };
+      if (cmd === "get_settings")
+        return {
+          defaultFolder: "C:\\Downloads",
+          defaultConnections: 8,
+          maxConcurrentDownloads: 3,
+          conflictPolicy: "autoRename",
+          speedLimitBps: 0,
+          theme: "dark",
+          clipboardMonitorEnabled: false,
+          minimizeToTrayOnClose: true,
+          browserBridgeEnabled: true,
+          pairingCode: "VDM-1234-5678",
+          bridgeToken: "tok_test",
+          githubMirrorPrefix: "",
+          securityScanEnabled: true,
+          securityHashLookupEnabled: true,
+          securityDeepAvForExecutables: true,
+          virustotalApiKey: "",
+        };
+      return null;
+    });
+
+    const { getByText } = render(<MainWindow />);
+
+    await waitFor(() => {
+      expect(getByText("Extracting...")).toBeTruthy();
+      expect(getByText("Preparing...")).toBeTruthy();
+    });
+
+    fireEvent.click(getByText("instagram_ABC123.mp4"));
+
+    await waitFor(() => {
+      expect(getByText("Extracting media stream & formats...")).toBeTruthy();
+    });
+  });
 });
