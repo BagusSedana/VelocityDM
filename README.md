@@ -13,7 +13,7 @@ Paste any link or catch downloads straight from Chrome, Edge & Brave — with ze
 
 [![Build & Release](https://img.shields.io/github/actions/workflow/status/BagusSedana/VelocityDM/build-release.yml?label=Build%20%26%20Release&logo=github)](https://github.com/BagusSedana/VelocityDM/actions)
 [![Release](https://img.shields.io/github/v/release/BagusSedana/VelocityDM?label=release&color=2f7cf6)](https://github.com/BagusSedana/VelocityDM/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial-f59e0b)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20M1%E2%80%93M4-0ea5e9)](https://github.com/BagusSedana/VelocityDM/releases/latest)
 [![Rust + Tauri v2](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%20v2-f97316?logo=rust)](Cargo.toml)
 
@@ -240,6 +240,10 @@ npx tauri build
 
 ## License
 
-VelocityDM is open-source software licensed under the **[MIT License](LICENSE)** — Copyright © 2026 [BagusSedana](https://github.com/BagusSedana).
+VelocityDM is **source-available** under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** — Copyright © 2026 [BagusSedana](https://github.com/BagusSedana).
 
-You are free to use, modify, distribute, and build upon VelocityDM in accordance with the terms of the MIT License.
+- ✅ **Allowed (noncommercial):** personal use, study, research, teaching, hobby projects, and noncommercial forks or modifications.
+- 📌 **Credit is required:** any copy, fork, or modified version must keep the `LICENSE` file and its `Required Notice:` line, and clearly credit **[@BagusSedana](https://github.com/BagusSedana)** with a link to this repository.
+- 💼 **Commercial use requires written permission:** selling, bundling into a paid product or service, or any use for commercial advantage needs prior approval. Open an [issue](https://github.com/BagusSedana/VelocityDM/issues) to request permission.
+
+> Releases up to and including **v0.2.9** were published under the MIT License; copies obtained under those releases remain under MIT. All later versions are licensed under PolyForm Noncommercial 1.0.0.

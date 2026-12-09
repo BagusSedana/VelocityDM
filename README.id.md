@@ -13,7 +13,7 @@ Paste link apa saja atau tangkap download otomatis dari Chrome, Edge & Brave —
 
 [![Build & Release](https://img.shields.io/github/actions/workflow/status/BagusSedana/VelocityDM/build-release.yml?label=Build%20%26%20Release&logo=github)](https://github.com/BagusSedana/VelocityDM/actions)
 [![Release](https://img.shields.io/github/v/release/BagusSedana/VelocityDM?label=release&color=2f7cf6)](https://github.com/BagusSedana/VelocityDM/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial-f59e0b)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20M1%E2%80%93M4-0ea5e9)](https://github.com/BagusSedana/VelocityDM/releases/latest)
 [![Rust + Tauri v2](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%20v2-f97316?logo=rust)](Cargo.toml)
 
@@ -198,6 +198,10 @@ flowchart LR
 
 ## Lisensi
 
-VelocityDM adalah perangkat lunak open-source berlisensi **[MIT License](LICENSE)** — Copyright © 2026 [BagusSedana](https://github.com/BagusSedana).
+VelocityDM bersifat **source-available** dengan lisensi **[PolyForm Noncommercial License 1.0.0](LICENSE)** — Copyright © 2026 [BagusSedana](https://github.com/BagusSedana).
 
-Kamu bebas menggunakan, memodifikasi, dan mendistribusikan ulang VelocityDM sesuai ketentuan Lisensi MIT.
+- ✅ **Boleh (non-komersial):** pemakaian pribadi, belajar, riset, mengajar, proyek hobi, serta fork atau modifikasi non-komersial.
+- 📌 **Wajib mencantumkan kredit:** setiap salinan, fork, atau versi modifikasi harus menyertakan file `LICENSE` beserta baris `Required Notice:`, dan mencantumkan kredit ke **[@BagusSedana](https://github.com/BagusSedana)** dengan tautan ke repositori ini.
+- 💼 **Penggunaan komersial wajib izin tertulis:** menjual, memasukkan ke produk/jasa berbayar, atau pemakaian untuk keuntungan komersial harus mendapat izin lebih dulu. Ajukan izin lewat [issue](https://github.com/BagusSedana/VelocityDM/issues).
+
+> Rilis sampai dengan **v0.2.9** diterbitkan dengan Lisensi MIT; salinan yang diperoleh dari rilis tersebut tetap berlisensi MIT. Semua versi setelahnya berlisensi PolyForm Noncommercial 1.0.0.
