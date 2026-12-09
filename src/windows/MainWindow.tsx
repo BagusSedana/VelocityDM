@@ -362,13 +362,17 @@ export function MainWindow() {
 
   const limitBps = settings?.speedLimitBps ?? 0;
   const toolchainState = useEngineStore((s) => s.toolchain);
-  const showCenteredComposer = tasks.length === 0;
+  const isEmptyWorkspace = tasks.length === 0;
 
   const quickDownloadComposer = (
     <>
-      <div className="flex items-center gap-2">
+      <div className={isEmptyWorkspace ? "flex flex-col gap-2.5" : "flex flex-wrap items-center gap-2"}>
         <div
-          className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border px-3 py-1.5 transition-colors focus-within:border-[var(--accent)]"
+          className={
+            isEmptyWorkspace
+              ? "flex h-11 w-full min-w-0 items-center gap-2.5 rounded-xl border px-3.5 transition-colors focus-within:border-[var(--accent)]"
+              : "flex h-[36px] min-w-[260px] flex-1 items-center gap-2 rounded-xl border px-3 transition-colors focus-within:border-[var(--accent)]"
+          }
           style={{
             backgroundColor: "var(--bg-canvas)",
             borderColor: "var(--border-strong)",
@@ -415,74 +419,115 @@ export function MainWindow() {
           )}
         </div>
 
-        {/* Inline Video / Audio Format Selector (always selectable for empty or media links) */}
-        <select
-          aria-label="Output format"
-          value={effectiveQuickFormat}
-          disabled={isNonMediaLink}
-          onChange={(e) => setQuickFormat(e.target.value as MediaFormat)}
-          title={
-            isNonMediaLink
-              ? "Direct & Google Drive links always preserve their original file format"
-              : "Choose MP4 video or MP3/M4A audio format for YouTube, SoundCloud, TikTok & media links"
+        <div
+          className={
+            isEmptyWorkspace
+              ? "flex flex-wrap items-center justify-between gap-2"
+              : "flex shrink-0 items-center gap-2"
           }
-          className="h-[34px] rounded-lg border px-2.5 text-[12.5px] outline-none disabled:opacity-50"
-          style={{
-            backgroundColor: "var(--bg-canvas)",
-            borderColor:
-              !isNonMediaLink && quickFormat !== "auto"
-                ? "var(--accent)"
-                : "var(--border-strong)",
-            color: "var(--text-primary)",
-          }}
         >
-          <option value="auto">
-            {isNonMediaLink ? "Original file" : "Auto format"}
-          </option>
-          <option value="videoBest">Video Best (MP4)</option>
-          <option value="video1080p">Video 1080p (MP4)</option>
-          <option value="video720p">Video 720p (MP4)</option>
-          <option value="audioMp3">Audio MP3 (320k)</option>
-          <option value="audioM4a">Audio M4A</option>
-        </select>
-
-        <button
-          type="button"
-          disabled={
-            quickBusy ||
-            !quickUrl.trim() ||
-            detectedSource?.kind === "drm_unsupported"
-          }
-          onClick={() => void handleQuickDownload()}
-          className="inline-flex h-[34px] items-center gap-1.5 rounded-lg px-4 text-[12.5px] font-semibold text-white transition-opacity hover:opacity-95 disabled:opacity-40"
-          style={{ backgroundColor: "var(--accent)" }}
-        >
-          {quickBusy ? (
-            <Loader2 size={14} className="animate-spin" />
-          ) : (
-            <Download size={14} />
+          {isEmptyWorkspace && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setIgGridInitialUrl(
+                    detectedSource?.label === "Instagram" ||
+                      detectedSource?.label === "Instagram Profile"
+                      ? quickUrl.trim() || undefined
+                      : undefined,
+                  );
+                  setShowInstagramGrid(true);
+                }}
+                className="inline-flex h-[34px] items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-strong)" }}
+              >
+                <LayoutGrid size={14} style={{ color: "var(--accent)" }} />
+                Instagram Grid &amp; Carousels
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowBatch(true)}
+                className="inline-flex h-[34px] items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-strong)" }}
+              >
+                <ListPlus size={14} />
+                Batch links
+              </button>
+            </div>
           )}
-          {quickBusy ? "Starting..." : "Download"}
-        </button>
 
-        <button
-          type="button"
-          onClick={() =>
-            void openFileInfoWindow(
-              quickUrl.trim() || undefined,
-              effectiveQuickFormat,
-            )
-          }
-          title="Open full Download File Info dialog (choose folder, connections & queue)"
-          className="inline-flex h-[34px] items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
-          style={{
-            backgroundColor: "var(--bg-canvas)",
-            borderColor: "var(--border-strong)",
-          }}
-        >
-          <SlidersHorizontal size={13} />
-          Details
-        </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Inline Video / Audio Format Selector (always selectable for empty or media links) */}
+            <select
+              aria-label="Output format"
+              value={effectiveQuickFormat}
+              disabled={isNonMediaLink}
+              onChange={(e) => setQuickFormat(e.target.value as MediaFormat)}
+              title={
+                isNonMediaLink
+                  ? "Direct & Google Drive links always preserve their original file format"
+                  : "Choose MP4 video or MP3/M4A audio format for YouTube, SoundCloud, TikTok & media links"
+              }
+              className="h-[34px] rounded-lg border px-2.5 text-[12.5px] outline-none disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--bg-canvas)",
+                borderColor:
+                  !isNonMediaLink && quickFormat !== "auto"
+                    ? "var(--accent)"
+                    : "var(--border-strong)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <option value="auto">
+                {isNonMediaLink ? "Original file" : "Auto format"}
+              </option>
+              <option value="videoBest">Video Best (MP4)</option>
+              <option value="video1080p">Video 1080p (MP4)</option>
+              <option value="video720p">Video 720p (MP4)</option>
+              <option value="audioMp3">Audio MP3 (320k)</option>
+              <option value="audioM4a">Audio M4A</option>
+            </select>
+
+            <button
+              type="button"
+              disabled={
+                quickBusy ||
+                !quickUrl.trim() ||
+                detectedSource?.kind === "drm_unsupported"
+              }
+              onClick={() => void handleQuickDownload()}
+              className="inline-flex h-[34px] items-center gap-1.5 rounded-lg px-4 text-[12.5px] font-semibold text-white transition-opacity hover:opacity-95 disabled:opacity-40"
+              style={{ backgroundColor: "var(--accent)" }}
+            >
+              {quickBusy ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <Download size={14} />
+              )}
+              {quickBusy ? "Starting..." : "Download"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                void openFileInfoWindow(
+                  quickUrl.trim() || undefined,
+                  effectiveQuickFormat,
+                )
+              }
+              title="Open full Download File Info dialog (choose folder, connections & queue)"
+              className="inline-flex h-[34px] items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
+              style={{
+                backgroundColor: "var(--bg-canvas)",
+                borderColor: "var(--border-strong)",
+              }}
+            >
+              <SlidersHorizontal size={13} />
+              Details
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* 1-Click MP4 / MP3 Quick Picker Pill Bar when a Media Link is Pasted */}
@@ -603,18 +648,16 @@ export function MainWindow() {
 
   return (
     <div className="flex h-screen flex-col" style={{ backgroundColor: "var(--bg-canvas)" }}>
-      {/* Seamless Quick-Paste Command Bar */}
+      {/* Clean Top Toolbar Header */}
       <header
-        className="border-b px-4 py-2.5"
+        className="border-b px-4 py-2"
         style={{
           backgroundColor: "var(--bg-surface)",
           borderColor: "var(--border-subtle)",
         }}
       >
-        {!showCenteredComposer && quickDownloadComposer}
-
         {/* Clean Secondary Action Strip */}
-        <div className={showCenteredComposer ? "flex flex-wrap items-center justify-between gap-2" : "mt-2 flex flex-wrap items-center justify-between gap-2"}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1">
             <ToolbarButton
               icon={<Play size={14} />}
@@ -903,76 +946,61 @@ export function MainWindow() {
         </aside>
 
         {/* Right Pane: Task Table + Live Segment & Security Shield Inspector */}
-        <main className="flex min-w-0 flex-1 flex-col">
-          {filteredTasks.length === 0 ? (
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          {isEmptyWorkspace ? (
             <div className="flex flex-1 flex-col items-center justify-center p-6">
-              {tasks.length === 0 ? (
+              <div
+                className="w-full max-w-3xl rounded-2xl border p-6 shadow-xl transition-all duration-300"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-strong)",
+                }}
+              >
+                <div className="mb-4 flex flex-col items-center text-center">
+                  <div
+                    className="mb-2.5 flex h-12 w-12 items-center justify-center rounded-xl border"
+                    style={{
+                      backgroundColor: "var(--accent-soft)",
+                      borderColor: "var(--border-subtle)",
+                    }}
+                  >
+                    <FolderDown size={22} style={{ color: "var(--accent)" }} />
+                  </div>
+                  <p className="text-[16px] font-semibold">
+                    Ready for high-speed downloads
+                  </p>
+                  <p className="mt-1 max-w-lg text-[12.5px] text-[var(--text-secondary)]">
+                    Paste any link right here — YouTube, Instagram, Pinterest, Google Drive, TikTok, SoundCloud, HLS .m3u8, or direct files.
+                  </p>
+                </div>
+
+                {quickDownloadComposer}
+
                 <div
-                  className="w-full max-w-3xl rounded-2xl border p-6 shadow-xl"
+                  className="mt-3.5 border-t pt-2.5 text-center text-[11.5px] text-[var(--text-muted)]"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  Tip: Press Cmd/Ctrl + N anytime to focus the link box
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col">
+              {/* Seamless Centered Quick-Paste Card (stays inside main canvas) */}
+              <div className="shrink-0 px-4 pt-3.5 pb-2.5">
+                <div
+                  className="mx-auto w-full max-w-5xl rounded-2xl border px-4 py-3 shadow-md transition-all duration-300"
                   style={{
                     backgroundColor: "var(--bg-surface)",
                     borderColor: "var(--border-strong)",
                   }}
                 >
-                  <div className="mb-4 flex flex-col items-center text-center">
-                    <div
-                      className="mb-2.5 flex h-12 w-12 items-center justify-center rounded-xl border"
-                      style={{
-                        backgroundColor: "var(--accent-soft)",
-                        borderColor: "var(--border-subtle)",
-                      }}
-                    >
-                      <FolderDown size={22} style={{ color: "var(--accent)" }} />
-                    </div>
-                    <p className="text-[16px] font-semibold">
-                      Ready for high-speed downloads
-                    </p>
-                    <p className="mt-1 max-w-lg text-[12.5px] text-[var(--text-secondary)]">
-                      Paste any link right here — YouTube, Instagram, Pinterest, Google Drive, TikTok, SoundCloud, HLS .m3u8, or direct files.
-                    </p>
-                  </div>
-
                   {quickDownloadComposer}
-
-                  <div
-                    className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3.5"
-                    style={{ borderColor: "var(--border-subtle)" }}
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIgGridInitialUrl(
-                            detectedSource?.label === "Instagram" ||
-                              detectedSource?.label === "Instagram Profile"
-                              ? quickUrl.trim() || undefined
-                              : undefined,
-                          );
-                          setShowInstagramGrid(true);
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
-                        style={{ borderColor: "var(--border-strong)" }}
-                      >
-                        <LayoutGrid size={14} style={{ color: "var(--accent)" }} />
-                        Instagram Grid &amp; Carousels
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowBatch(true)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
-                        style={{ borderColor: "var(--border-strong)" }}
-                      >
-                        <ListPlus size={14} />
-                        Batch links
-                      </button>
-                    </div>
-                    <span className="text-[11.5px] text-[var(--text-muted)]">
-                      Tip: Press Cmd/Ctrl + N anytime to focus the link box
-                    </span>
-                  </div>
                 </div>
-              ) : (
-                <div className="flex flex-col items-center gap-3 text-center">
+              </div>
+
+              {filteredTasks.length === 0 ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
                   <div
                     className="flex h-12 w-12 items-center justify-center rounded-xl border"
                     style={{
@@ -991,30 +1019,40 @@ export function MainWindow() {
                     </p>
                   </div>
                 </div>
+              ) : (
+                <div className="flex min-h-0 flex-1 flex-col px-4 pb-3">
+                  <div
+                    className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col overflow-hidden rounded-xl border"
+                    style={{
+                      backgroundColor: "var(--bg-surface)",
+                      borderColor: "var(--border-subtle)",
+                    }}
+                  >
+                    <TaskTable
+                      tasks={filteredTasks}
+                      categories={categories}
+                      queues={queues}
+                      selectedTaskIds={selectedTaskIds}
+                      onSelectChange={setSelectedTaskIds}
+                      onStart={(id) => void startTask(id)}
+                      onPause={(id) => void pauseTask(id)}
+                      onRemove={(id, del) => void removeTask(id, del)}
+                      onAssignQueue={(id, qid) => void setTaskQueue(id, qid)}
+                      onOpenFile={(id) => void openFile(id)}
+                      onRevealFolder={(id) => void revealInExplorer(id)}
+                      onOpenProgress={(id) => void openProgressWindow(id)}
+                      onVerifySha256={(id) => void verifyChecksum(id, "sha256")}
+                      onRescanSecurity={(id) => void rescanTaskSecurity(id)}
+                      onCopyUrl={(u) => {
+                        suppressClipboardUrl(u);
+                        lastClipboardRef.current = u;
+                        void navigator.clipboard.writeText(u);
+                      }}
+                    />
+                  </div>
+                </div>
               )}
             </div>
-          ) : (
-            <TaskTable
-              tasks={filteredTasks}
-              categories={categories}
-              queues={queues}
-              selectedTaskIds={selectedTaskIds}
-              onSelectChange={setSelectedTaskIds}
-              onStart={(id) => void startTask(id)}
-              onPause={(id) => void pauseTask(id)}
-              onRemove={(id, del) => void removeTask(id, del)}
-              onAssignQueue={(id, qid) => void setTaskQueue(id, qid)}
-              onOpenFile={(id) => void openFile(id)}
-              onRevealFolder={(id) => void revealInExplorer(id)}
-              onOpenProgress={(id) => void openProgressWindow(id)}
-              onVerifySha256={(id) => void verifyChecksum(id, "sha256")}
-              onRescanSecurity={(id) => void rescanTaskSecurity(id)}
-              onCopyUrl={(u) => {
-                suppressClipboardUrl(u);
-                lastClipboardRef.current = u;
-                void navigator.clipboard.writeText(u);
-              }}
-            />
           )}
 
           {/* Selected-Task Live Segment & Security Shield Inspector */}
