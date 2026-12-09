@@ -2021,23 +2021,40 @@ impl DownloadPack for YtDlpPack {
         }
 
         let mut cancel_rx = req.cancel_rx.clone();
-        let bin = self.resolve_or_install_ytdlp(&mut cancel_rx).await?;
-        let ffmpeg_bin = self
-            .resolve_or_install_ffmpeg(&bin, &mut cancel_rx)
-            .await?;
 
-        if req.media_format == MediaFormat::AudioMp3 && ffmpeg_bin.is_none() {
-            return Err(CoreError::Other(
-                "MP3 audio extraction requires ffmpeg. Open Options -> Media & mirrors and click 'Install yt-dlp + ffmpeg' (1-click setup)."
-                    .to_string(),
-            ));
+        // Fast-path for Pinterest photo/GIF pins: extract & download directly via HTTP
+        // without waiting for yt-dlp or ffmpeg auto-installation on first run.
+        let mut effective_url = req.url.clone();
+        let mut pin_fallback_media: Option<PinterestPinMedia> = None;
+        let mut pinterest_checked = false;
+        if is_pinterest_url(&req.url)
+            && !matches!(req.media_format, MediaFormat::AudioMp3 | MediaFormat::AudioM4a)
+        {
+            if let Ok(Some(pin_media)) = self
+                .fetch_pinterest_pin_media(None, None, &req.url, &req.headers, &mut cancel_rx)
+                .await
+            {
+                pinterest_checked = true;
+                if !pin_media.canonical_url.is_empty() {
+                    effective_url = pin_media.canonical_url.clone();
+                }
+                let has_video = pin_media.items.iter().any(|i| i.is_video);
+                if !has_video || pin_media.items.len() > 1 {
+                    return self
+                        .download_pinterest_media_items(&req, &pin_media, &mut cancel_rx)
+                        .await;
+                }
+                pin_fallback_media = Some(pin_media);
+            }
         }
+
+        let bin = self.resolve_or_install_ytdlp(&mut cancel_rx).await?;
+        let mut ffmpeg_bin = find_binary("ffmpeg", self.app_data_dir.as_deref());
 
         let proxy = maybe_start_local_dns_proxy(&bin).await;
         let proxy_url = proxy.as_ref().map(|p| p.proxy_url());
-        let has_ffmpeg = ffmpeg_bin.is_some();
 
-        // Instagram unified handler: supports Reels/Videos, Single Photo Feeds, and Multi-Slide Carousels
+        // Instagram unified handler: runs BEFORE auto-downloading ffmpeg so IG photos/carousels start immediately
         let mut ig_fallback_post: Option<InstagramFeedPost> = None;
         if is_instagram_url(&req.url)
             && is_real_ytdlp_binary(&bin)
@@ -2056,7 +2073,7 @@ impl DownloadPack for YtDlpPack {
                 let prefer_dash_1080p = post.items.len() == 1
                     && post.items[0].is_video
                     && post.has_dash_video
-                    && has_ffmpeg
+                    && ffmpeg_bin.is_some()
                     && matches!(req.media_format, MediaFormat::VideoBest | MediaFormat::Video1080p);
 
                 if !prefer_dash_1080p {
@@ -2068,10 +2085,8 @@ impl DownloadPack for YtDlpPack {
             }
         }
 
-        // Pinterest unified handler: supports Video Pins, full-res Photo/GIF Pins, Story/Idea Pins & pin.it shortlinks
-        let mut effective_url = req.url.clone();
-        let mut pin_fallback_media: Option<PinterestPinMedia> = None;
-        if is_pinterest_url(&req.url) && is_real_ytdlp_binary(&bin) {
+        // Pinterest fallback via yt-dlp --write-pages (if direct reqwest did not extract media)
+        if !pinterest_checked && is_pinterest_url(&req.url) && is_real_ytdlp_binary(&bin) {
             if let Ok(Some(pin_media)) = self
                 .fetch_pinterest_pin_media(
                     Some(&bin),
@@ -2102,6 +2117,22 @@ impl DownloadPack for YtDlpPack {
                 }
             }
         }
+
+        // Only auto-install ffmpeg when actually invoking yt-dlp for video/audio downloads
+        if ffmpeg_bin.is_none() {
+            ffmpeg_bin = self
+                .resolve_or_install_ffmpeg(&bin, &mut cancel_rx)
+                .await?;
+        }
+
+        if req.media_format == MediaFormat::AudioMp3 && ffmpeg_bin.is_none() {
+            return Err(CoreError::Other(
+                "MP3 audio extraction requires ffmpeg. Open Options -> Media & mirrors and click 'Install yt-dlp + ffmpeg' (1-click setup)."
+                    .to_string(),
+            ));
+        }
+
+        let has_ffmpeg = ffmpeg_bin.is_some();
 
         let mut cmd = Command::new(&bin);
         #[cfg(windows)]
